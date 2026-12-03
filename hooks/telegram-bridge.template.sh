@@ -1,15 +1,18 @@
 #!/usr/bin/env bash
-# Telegram bridge poll script — hardened P0/P1 edition.
+# Telegram bridge poll script — hardened P0/P1 + zero-token group pre-filter edition.
 #
 # Key guarantees:
-#  - flock mutex around all pending.json / seen.json read-modify-write cycles
+#  - flock mutex around all pending.json / seen.json / ambient writes
 #    (shared with warm-wait.sh and ack-batch.sh) to eliminate lost updates.
 #  - Fresh timestamp (now_s) captured AFTER get-updates returns so landed_at,
 #    reclaim windows, and warm.json heartbeat checks are never 25s stale.
 #  - Per-(chat_id, message_thread_id) batch bucketing so an escalation in one
 #    chat or forum topic never blocks direct replies in another.
-#  - Topic-aware typing indicators (--message-thread-id).
-#  - Optional bot_username override from ~/workspace/telegram-bridge/config.json.
+#  - Cross-bot handoff support: extracts reply_to_text and reply_to_from_* so
+#    replying to another bot's message and mentioning this bot passes full context.
+#  - Zero-token group pre-filter + ambient ring buffer: unmentioned group
+#    messages are recorded silently to ambient/<chat_id>[-t<tid>].jsonl without
+#    waking the LLM, and attached as ambient_context when this bot IS mentioned.
 set -euo pipefail
 source "$HATCH_HOOK_RUNTIME"
 
@@ -17,28 +20,39 @@ HELPER="$HOME/workspace/custom-connectors/custom.telegram-bot/bin/telegram_bot.p
 CONFIG_FILE="$HOME/workspace/telegram-bridge/config.json"
 # 模板说明：把 YOUR_BOT_USERNAME 换成你自己 Bot 的用户名（不带 @），或在 config.json 中设置 bot_username。
 BOT_USERNAME="YOUR_BOT_USERNAME"
+REQUIRE_MENTION_DEFAULT="true"
+AMBIENT_ENABLED="true"
+AMBIENT_MAX=15
+
 if [[ -s "$CONFIG_FILE" ]]; then
   cfg_bot="$(jq -r '.bot_username // empty' "$CONFIG_FILE" 2>/dev/null || true)"
   if [[ -n "$cfg_bot" ]]; then
     BOT_USERNAME="${cfg_bot#@}"
   fi
+  cfg_req="$(jq -r 'if .group_prefilter.require_mention_default == false then "false" else "true" end' "$CONFIG_FILE" 2>/dev/null || printf 'true')"
+  REQUIRE_MENTION_DEFAULT="$cfg_req"
+  cfg_amb="$(jq -r 'if .group_prefilter.ambient_buffer_enabled == false then "false" else "true" end' "$CONFIG_FILE" 2>/dev/null || printf 'true')"
+  AMBIENT_ENABLED="$cfg_amb"
+  cfg_max="$(jq -r '.group_prefilter.ambient_buffer_max_entries // 15' "$CONFIG_FILE" 2>/dev/null || printf '15')"
+  if [[ "$cfg_max" =~ ^[0-9]+$ ]] && (( cfg_max > 0 )); then
+    AMBIENT_MAX="$cfg_max"
+  fi
 fi
 
 QUEUE_DIR="$HOME/workspace/telegram-bridge/queue"
-mkdir -p "$QUEUE_DIR"
-chmod 700 "$QUEUE_DIR" 2>/dev/null || true
-PENDING="$QUEUE_DIR/pending.json"    # [{batch_id, chat_id, message_thread_id, landed_at, woken_at, status, messages, callbacks}]
-SEEN="$QUEUE_DIR/seen.json"          # [{key, ts}] cap 500
-HEARTBEAT="$QUEUE_DIR/heartbeat.json" # {ts} touched on every successful fetch
+AMBIENT_DIR="$HOME/workspace/telegram-bridge/ambient"
+mkdir -p "$QUEUE_DIR" "$AMBIENT_DIR"
+chmod 700 "$QUEUE_DIR" "$AMBIENT_DIR" 2>/dev/null || true
+PENDING="$QUEUE_DIR/pending.json"
+SEEN="$QUEUE_DIR/seen.json"
+HEARTBEAT="$QUEUE_DIR/heartbeat.json"
 LOCK_FILE="$QUEUE_DIR/.queue.lock"
 RECLAIM_SECS=600
 
-# init queue files if missing/empty (atomic, 0600)
 for f in "$PENDING" "$SEEN"; do
   if [[ ! -s "$f" ]]; then printf '%s' '[]' > "$f.tmp.$$" && mv "$f.tmp.$$" "$f"; chmod 600 "$f" 2>/dev/null || true; fi
 done
 
-# Locked atomic jq rewrite: jq_write_locked <file> <jq args...>
 jq_write_locked() {
   local file="$1"; shift
   (
@@ -50,6 +64,58 @@ jq_write_locked() {
       rm -f "$tmp"; exit 1
     fi
   ) 9>"$LOCK_FILE"
+}
+
+ambient_file_for() {
+  local cid="$1" tid="$2"
+  if [[ -n "$tid" && "$tid" != "null" ]]; then
+    printf '%s/%s-t%s.jsonl' "$AMBIENT_DIR" "$cid" "$tid"
+  else
+    printf '%s/%s.jsonl' "$AMBIENT_DIR" "$cid"
+  fi
+}
+
+append_ambient_locked() {
+  local cid="$1" tid="$2" line="$3"
+  local af
+  af="$(ambient_file_for "$cid" "$tid")"
+  (
+    flock -w 10 9
+    printf '%s\n' "$line" >> "$af"
+    local tmp="$af.tmp.$$"
+    tail -n "$AMBIENT_MAX" "$af" > "$tmp" 2>/dev/null && mv "$tmp" "$af" || rm -f "$tmp"
+    chmod 600 "$af" 2>/dev/null || true
+  ) 9>"$LOCK_FILE"
+}
+
+read_ambient_json() {
+  local cid="$1" tid="$2"
+  local af
+  af="$(ambient_file_for "$cid" "$tid")"
+  if [[ ! -s "$af" ]]; then
+    printf '[]'
+    return 0
+  fi
+  jq -s -c '.' "$af" 2>/dev/null || printf '[]'
+}
+
+group_requires_mention() {
+  local cid="$1"
+  if [[ -s "$CONFIG_FILE" ]]; then
+    local val
+    val="$(jq -r --arg cid "$cid" '
+      if (.groups[$cid] | has("require_mention")) then
+        (.groups[$cid].require_mention | tostring)
+      else
+        empty
+      end
+    ' "$CONFIG_FILE" 2>/dev/null || true)"
+    if [[ "$val" == "true" || "$val" == "false" ]]; then
+      printf '%s' "$val"
+      return 0
+    fi
+  fi
+  printf '%s' "$REQUIRE_MENTION_DEFAULT"
 }
 
 touch_heartbeat() {
@@ -73,7 +139,6 @@ fi
 # Refresh timestamp AFTER the up-to-25s long-poll completes.
 now_s="$(date +%s)"
 
-# Fetch succeeded: the poll loop is alive, even if there is nothing new.
 touch_heartbeat
 
 count="$(printf '%s' "$raw" | jq -r '.result | length' 2>/dev/null || printf '0')"
@@ -91,6 +156,10 @@ messages="$(printf '%s' "$raw" | jq -c '[.result[] | select(.message != null) | 
   mentions_bot: (.message as $m | ((($m.text // "") + " " + ($m.caption // "")) | contains("@'"$BOT_USERNAME"'")) or ([($m.entities // [])[] | select(.type == "mention") | ($m.text // "")[.offset:(.offset + .length)]] + [($m.caption_entities // [])[] | select(.type == "mention") | ($m.caption // "")[.offset:(.offset + .length)]] | any(. == "@'"$BOT_USERNAME"'"))),
   reply_to_bot: ((.message.reply_to_message.from.username // "") == "'"$BOT_USERNAME"'"),
   reply_to_message_id: (.message.reply_to_message.message_id // null),
+  reply_to_from_username: (.message.reply_to_message.from.username // ""),
+  reply_to_from_first_name: (.message.reply_to_message.from.first_name // ""),
+  reply_to_is_bot: (.message.reply_to_message.from.is_bot // false),
+  reply_to_text: (.message.reply_to_message.text // .message.reply_to_message.caption // ""),
   media_group_id: (.message.media_group_id // ""),
   text: (.message.text // .message.caption // ""),
   caption: (.message.caption // ""),
@@ -131,7 +200,7 @@ callbacks="$(printf '%s' "$raw" | jq -c '[.result[] | select(.callback_query != 
   data: (.callback_query.data // "")
 }]')"
 
-# --- dedupe against seen.json (message_id / callback_id) under lock ---
+# --- dedupe against seen.json under lock ---
 seen_keys="$(
   (
     flock -w 10 9
@@ -149,6 +218,51 @@ if [[ "$(printf '%s' "$all_new_keys" | jq -r 'length')" != "0" ]]; then
   jq_write_locked "$SEEN" --argjson keys "$all_new_keys" --argjson now "$now_s" \
     '. + [$keys[] | {key: ., ts: $now}] | sort_by(.ts) | .[-500:]'
 fi
+
+# --- zero-token group pre-filter + ambient ring buffer ---
+# For group chats (chat_id < 0) where require_mention is enabled, messages that
+# neither mention nor reply to this bot are appended to ambient/<chat>[-t<tid>].jsonl
+# and NOT queued/woken (0 LLM tokens).
+filtered_messages="[]"
+if [[ "$(printf '%s' "$new_messages" | jq -r 'length')" != "0" ]]; then
+  while IFS= read -r msg_line; do
+    [[ -n "$msg_line" ]] || continue
+    cid="$(printf '%s' "$msg_line" | jq -r '.chat_id')"
+    tid="$(printf '%s' "$msg_line" | jq -r '.message_thread_id // ""')"
+    is_group=0
+    if [[ "$cid" == -* ]]; then is_group=1; fi
+
+    keep=1
+    if (( is_group == 1 )); then
+      req_m="$(group_requires_mention "$cid")"
+      if [[ "$req_m" == "true" ]]; then
+        m_bot="$(printf '%s' "$msg_line" | jq -r '.mentions_bot')"
+        r_bot="$(printf '%s' "$msg_line" | jq -r '.reply_to_bot')"
+        m_kind="$(printf '%s' "$msg_line" | jq -r '.media_kind')"
+        if [[ "$m_bot" != "true" && "$r_bot" != "true" && "$m_kind" != "service" ]]; then
+          keep=0
+        fi
+      fi
+    fi
+
+    if (( keep == 1 )); then
+      filtered_messages="$(jq -cn --argjson arr "$filtered_messages" --argjson item "$msg_line" '$arr + [$item]')"
+    elif [[ "$AMBIENT_ENABLED" == "true" ]]; then
+      amb_entry="$(printf '%s' "$msg_line" | jq -c --argjson ts "$now_s" '{
+        ts: $ts,
+        message_id: .message_id,
+        from_id: .from_id,
+        from_username: .from_username,
+        from_first_name: .from_first_name,
+        text: .text,
+        reply_to_from_username: .reply_to_from_username,
+        reply_to_text: (.reply_to_text[0:300])
+      }')"
+      append_ambient_locked "$cid" "$tid" "$amb_entry"
+    fi
+  done < <(printf '%s' "$new_messages" | jq -c '.[]')
+fi
+new_messages="$filtered_messages"
 
 # Answer every NEW callback_query immediately before waking the worker.
 cb_ids="$(printf '%s' "$new_callbacks" | jq -r '.[].callback_id')"
@@ -188,11 +302,29 @@ if [[ "$(printf '%s' "$new_messages" | jq -r 'length')" != "0" || "$(printf '%s'
         landed_at: $ts,
         woken_at: null,
         status: "queued",
+        ambient_context: [],
         messages: [$msgs[] | select(.chat_id == $k.chat_id and .message_thread_id == $k.message_thread_id)],
         callbacks: [$cbs[] | select(.chat_id == $k.chat_id and .message_thread_id == $k.message_thread_id)]
       }
     )
   ')"
+
+  # Attach ambient_context for group buckets when enabled
+  if [[ "$AMBIENT_ENABLED" == "true" ]]; then
+    enriched_batches="[]"
+    while IFS= read -r b_line; do
+      [[ -n "$b_line" ]] || continue
+      bcid="$(printf '%s' "$b_line" | jq -r '.chat_id')"
+      btid="$(printf '%s' "$b_line" | jq -r '.message_thread_id // ""')"
+      if [[ "$bcid" == -* ]]; then
+        amb_arr="$(read_ambient_json "$bcid" "$btid")"
+        b_line="$(printf '%s' "$b_line" | jq -c --argjson amb "$amb_arr" '.ambient_context = $amb')"
+      fi
+      enriched_batches="$(jq -cn --argjson arr "$enriched_batches" --argjson item "$b_line" '$arr + [$item]')"
+    done < <(printf '%s' "$new_batches" | jq -c '.[]')
+    new_batches="$enriched_batches"
+  fi
+
   jq_write_locked "$PENDING" --argjson bs "$new_batches" '. + $bs'
 fi
 
