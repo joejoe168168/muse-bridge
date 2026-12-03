@@ -37,6 +37,7 @@ Muse 会自动读取 [`AGENTS.md`](AGENTS.md) 完成脚本拷贝、权限配置�
 - **Markdown 转 Telegram HTML + 代码块防劈断**：自动将 Markdown 转为安全 HTML（解析失败自动降级纯文本），超 4000 字切分时自动闭合/重开 ` ```lang ` 代码围栏。
 - **全路径幂等与 429 重试**：超长多段消息在切分前先查 24 小时 ledger 并按分段记子 key，支持 HTTP 429 `retry_after` 与网络抖动退避重试；新增 `send-video-file` 流式视频发送。
 - **Ack 表情回执、进度草稿与热切换**：支持收到消息自动贴 `👀`、内置 `progress-draft.py` 可编辑进度清单、支持 `edited_message` 监听、`/activation always|mention` 会话级热切换及可选 `response_prefix`。
+- **主动推送 API、耗时监控与多媒体闭环（v1.3.0）**：新增 `notify.py` 让 Muse 后台定时任务、长任务完成和异常告警可主动推送到 Telegram（支持静默时段、`critical` 穿透、去重和附带图文/视频）；新增 `metrics.py` 真实统计端到端 P50/P95 延迟（自动集成进 `doctor.sh`）；新增 `media-fetch.py` 标准化媒体拉取；将超 20 秒长任务与 `warm-wait` 彻底解耦；补齐 `/history` 及 `/new`/`/reset` 跨会话 `carryover_summary` 延续。
 - **运维体检与秒级退回（v1.2.0）**：新增 `doctor.sh` 一键体检（退出码 `0/1/2`）、`prune-media.sh` 媒体缓存清理、`release-batch.sh` 显式退回队列（失败 5 秒内重试无需傻等超时）、首次启动防历史积压轰炸（`skip_backlog_on_first_run`）以及发送前连发合并提示。
 - **通用插件扩展点**：`config.json` 提供默认关闭的 `hooks.on_record_script`，可异步将对话事件同步至 Hindsight、Notion、Obsidian 或自定义 Webhook，零外部依赖。
 
