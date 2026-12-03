@@ -1,29 +1,7 @@
 #!/usr/bin/env bash
 # warm-wait.sh — block until a new queued batch lands, or time runs out.
-#
-# Called by the responder worker AFTER it has replied directly to a batch.
-# The worker stays warm so a follow-up message inside the window is
-# answered by this same (already hot) worker instead of a fresh cold one.
-#
-# Usage: warm-wait.sh --worker-id <id> --idle-secs 180 --total-secs 600
-#   [--queue-dir <dir>]   (queue dir defaults to
-#   ~/workspace/telegram-bridge/queue)
-#
-# Exit 0: new queued batches found. Their JSON array is printed on stdout,
-#   and they are claimed (marked inflight, woken_at=now) so the poll script
-#   will not wake a duplicate worker for them.
-# Exit 2: idle timeout — no new batch within --idle-secs.
-# Exit 3: total budget (--total-secs since the warm marker was created)
-#   exhausted.
-# Exit 1: internal error (bad args, unreadable queue).
-#
-# While waiting it maintains queue/warm.json (worker_id, started_at,
-# last_heartbeat) refreshed every ~5s. The poll script treats a marker
-# with a heartbeat fresher than 60s as a live warm worker and skips its
-# wake. On timeout exit the marker is removed, but only if it still
-# belongs to this worker id. If this process is killed, the marker simply
-# goes stale and the poll script resumes waking — no batch is lost, it
-# stays queued until acked.
+# Uses flock on .queue.lock (shared with telegram-bridge.sh & ack-batch.sh)
+# so claiming queued batches never races with landing or acking.
 set -euo pipefail
 
 WORKER_ID=""
@@ -45,13 +23,11 @@ done
 
 PENDING="$QUEUE_DIR/pending.json"
 WARM="$QUEUE_DIR/warm.json"
+LOCK_FILE="$QUEUE_DIR/.queue.lock"
 mkdir -p "$QUEUE_DIR"
 chmod 700 "$QUEUE_DIR" 2>/dev/null || true
 [[ -s "$PENDING" ]] || { printf '%s' '[]' > "$PENDING.tmp.$$" && mv "$PENDING.tmp.$$" "$PENDING"; chmod 600 "$PENDING" 2>/dev/null || true; }
 
-# started_at persists across calls in the marker, so the total budget is
-# enforced even if the caller miscounts. A marker from another worker id
-# is never overwritten.
 now_s="$(date +%s)"
 started_at="$now_s"
 if [[ -s "$WARM" ]]; then
@@ -76,22 +52,28 @@ remove_marker_if_mine() {
   fi
 }
 
-# Claim queued batches: mark inflight so the poll script will not wake a
-# duplicate worker for them, and print them for the caller.
 claim_queued() {
   local now="$1"
   local claimed
-  claimed="$(jq -c --argjson now "$now" '[.[] | select(.status == "queued")]' "$PENDING" 2>/dev/null || printf '')"
-  if [[ -z "$claimed" ]]; then return 1; fi
-  if [[ "$(printf '%s' "$claimed" | jq -r 'length')" == "0" ]]; then return 1; fi
-  local tmp="$PENDING.tmp.$$"
-  if jq --argjson now "$now" \
-      '[.[] | if .status == "queued" then .status = "inflight" | .woken_at = $now else . end]' \
-      "$PENDING" > "$tmp" 2>/dev/null; then
-    mv "$tmp" "$PENDING"; chmod 600 "$PENDING" 2>/dev/null || true
-  else
-    rm -f "$tmp"; return 1
-  fi
+  claimed="$(
+    (
+      flock -w 10 9
+      local found
+      found="$(jq -c '[.[] | select(.status == "queued")]' "$PENDING" 2>/dev/null || printf '[]')"
+      if [[ "$(printf '%s' "$found" | jq -r 'length')" == "0" ]]; then
+        exit 1
+      fi
+      local tmp="$PENDING.tmp.$$"
+      if jq --argjson now "$now" \
+          '[.[] | if .status == "queued" then .status = "inflight" | .woken_at = $now else . end]' \
+          "$PENDING" > "$tmp" 2>/dev/null; then
+        mv "$tmp" "$PENDING"; chmod 600 "$PENDING" 2>/dev/null || true
+      else
+        rm -f "$tmp"; exit 1
+      fi
+      printf '%s\n' "$found"
+    ) 9>"$LOCK_FILE"
+  )" || return 1
   printf '%s\n' "$claimed"
   return 0
 }
