@@ -165,20 +165,20 @@ touch_heartbeat
 count="$(printf '%s' "$raw" | jq -r '.result | length' 2>/dev/null || printf '0')"
 
 if [[ "$count" != "0" ]]; then
-messages="$(printf '%s' "$raw" | jq -c '[.result[] | select($msg != null or .edited_message != null) | ($msg // .edited_message) as $msg | (.edited_message != null) as $is_ed | {
+messages="$(printf '%s' "$raw" | jq -c '[.result[] | select(.message != null or .edited_message != null) | (.message // .edited_message) as $msg | (.edited_message != null) as $is_ed | {
   update_id: .update_id,
   is_edited: $is_ed,
   edit_date: ($msg.edit_date // null),
-  message_id: $msg$msg_id,
+  message_id: $msg.message_id,
   chat_id: $msg.chat.id,
-  message_thread_id: ($msg$msg_thread_id // null),
+  message_thread_id: ($msg.message_thread_id // null),
   from_id: $msg.from.id,
   from_username: ($msg.from.username // ""),
   from_first_name: ($msg.from.first_name // ""),
   from_is_bot: ($msg.from.is_bot // false),
   mentions_bot: ($msg as $m | ((($m.text // "") + " " + ($m.caption // "")) | contains("@'"$BOT_USERNAME"'")) or ([($m.entities // [])[] | select(.type == "mention") | ($m.text // "")[.offset:(.offset + .length)]] + [($m.caption_entities // [])[] | select(.type == "mention") | ($m.caption // "")[.offset:(.offset + .length)]] | any(. == "@'"$BOT_USERNAME"'"))),
   reply_to_bot: (($msg.reply_to_message.from.username // "") == "'"$BOT_USERNAME"'"),
-  reply_to_message_id: ($msg.reply_to_message$msg_id // null),
+  reply_to_message_id: ($msg.reply_to_message.message_id // null),
   reply_to_from_username: ($msg.reply_to_message.from.username // ""),
   reply_to_from_first_name: ($msg.reply_to_message.from.first_name // ""),
   reply_to_is_bot: ($msg.reply_to_message.from.is_bot // false),
@@ -189,8 +189,8 @@ messages="$(printf '%s' "$raw" | jq -c '[.result[] | select($msg != null or .edi
   has_photo: ($msg.photo != null),
   photo_file_id: (if $msg.photo then ($msg.photo[-1].file_id) else "" end),
   photo_count: ($msg.photo // [] | length),
-  media_kind: (if $msg.photo then "photo" elif $msg.voice then "voice" elif $msg.document then "document" elif $msg.video then "video" elif $msg.audio then "audio" elif $msg.sticker then "sticker" elif $msg.animation then "animation" elif $msg.video_note then "video_note" elif ($msg.text != null) then "text" elif ($msg.new_chat_members != null or $msg.left_chat_member != null or $msg.new_chat_title != null or $msg.pinned_message != null or $msg.migrate_from_chat_id != null or $msg.migrate_to_chat_id != null or $msg.group_chat_created != null or $msg.supergroup_chat_created != null or $msg.forum_topic_created != null or $msg.forum_topic_edited != null or $msg.forum_topic_closed != null or $msg.forum_topic_reopened != null or $msg.video_chat_started != null or $msg.video_chat_ended != null or $msg.video_chat_participants_invited != null or $msg$msg_auto_delete_timer_changed != null or $msg.chat_owner_left != null or $msg.chat_owner_changed != null or $msg.proximity_alert_triggered != null) then "service" else "none" end),
-  service_kind: (if $msg.new_chat_members then "new_chat_members" elif $msg.left_chat_member then "left_chat_member" elif $msg.new_chat_title then "new_chat_title" elif $msg.pinned_message then "pinned_message" elif $msg.migrate_from_chat_id then "migrate_from_chat_id" elif $msg.migrate_to_chat_id then "migrate_to_chat_id" elif $msg.group_chat_created then "group_chat_created" elif $msg.supergroup_chat_created then "supergroup_chat_created" elif ($msg.forum_topic_created != null or $msg.forum_topic_edited != null or $msg.forum_topic_closed != null or $msg.forum_topic_reopened != null or $msg.video_chat_started != null or $msg.video_chat_ended != null or $msg.video_chat_participants_invited != null or $msg$msg_auto_delete_timer_changed != null or $msg.chat_owner_left != null or $msg.chat_owner_changed != null or $msg.proximity_alert_triggered != null) then "other" else "" end),
+  media_kind: (if $msg.photo then "photo" elif $msg.voice then "voice" elif $msg.document then "document" elif $msg.video then "video" elif $msg.audio then "audio" elif $msg.sticker then "sticker" elif $msg.animation then "animation" elif $msg.video_note then "video_note" elif ($msg.text != null) then "text" elif ($msg.new_chat_members != null or $msg.left_chat_member != null or $msg.new_chat_title != null or $msg.pinned_message != null or $msg.migrate_from_chat_id != null or $msg.migrate_to_chat_id != null or $msg.group_chat_created != null or $msg.supergroup_chat_created != null or $msg.forum_topic_created != null or $msg.forum_topic_edited != null or $msg.forum_topic_closed != null or $msg.forum_topic_reopened != null or $msg.video_chat_started != null or $msg.video_chat_ended != null or $msg.video_chat_participants_invited != null or $msg.message_auto_delete_timer_changed != null or $msg.chat_owner_left != null or $msg.chat_owner_changed != null or $msg.proximity_alert_triggered != null) then "service" else "none" end),
+  service_kind: (if $msg.new_chat_members then "new_chat_members" elif $msg.left_chat_member then "left_chat_member" elif $msg.new_chat_title then "new_chat_title" elif $msg.pinned_message then "pinned_message" elif $msg.migrate_from_chat_id then "migrate_from_chat_id" elif $msg.migrate_to_chat_id then "migrate_to_chat_id" elif $msg.group_chat_created then "group_chat_created" elif $msg.supergroup_chat_created then "supergroup_chat_created" elif ($msg.forum_topic_created != null or $msg.forum_topic_edited != null or $msg.forum_topic_closed != null or $msg.forum_topic_reopened != null or $msg.video_chat_started != null or $msg.video_chat_ended != null or $msg.video_chat_participants_invited != null or $msg.message_auto_delete_timer_changed != null or $msg.chat_owner_left != null or $msg.chat_owner_changed != null or $msg.proximity_alert_triggered != null) then "other" else "" end),
   new_chat_members: (($msg.new_chat_members // []) | map({id: .id, username: (.username // ""), first_name: (.first_name // ""), is_bot: (.is_bot // false)})),
   migrate_from_chat_id: ($msg.migrate_from_chat_id // null),
   migrate_to_chat_id: ($msg.migrate_to_chat_id // null),
