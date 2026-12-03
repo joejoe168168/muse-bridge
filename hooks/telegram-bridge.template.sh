@@ -26,6 +26,7 @@ AMBIENT_MAX=15
 ACK_REACTIONS="true"
 ACTIVATION_TOGGLE="false"
 ALLOWED_UPDATES="message,callback_query,edited_message"
+SKIP_BACKLOG_FIRST_RUN="true"
 
 if [[ -s "$CONFIG_FILE" ]]; then
   cfg_bot="$(jq -r '.bot_username // empty' "$CONFIG_FILE" 2>/dev/null || true)"
@@ -172,6 +173,15 @@ touch_heartbeat
 count="$(printf '%s' "$raw" | jq -r '.result | length' 2>/dev/null || printf '0')"
 
 if [[ "$count" != "0" ]]; then
+# First-run backlog guard: when offset is empty on initial setup, advance the
+# cursor past stale pre-install messages without waking Muse.
+if [[ -z "$offset" && "$SKIP_BACKLOG_FIRST_RUN" == "true" ]]; then
+  init_offset="$(printf '%s' "$raw" | jq -r '([.result[].update_id] | max) + 1')"
+  init_state="$(printf '%s' "$state" | jq -c --argjson off "$init_offset" '.offset = $off')"
+  hook_state_set "$init_state"
+  log "first_run_backlog_skipped" "$(jq -cn --argjson n "$count" --argjson off "$init_offset" '{skipped: $n, offset: $off}')"
+  silent "first-run backlog skipped"
+fi
 messages="$(printf '%s' "$raw" | jq -c '[.result[] | select(.message != null or .edited_message != null) | (.message // .edited_message) as $msg | (.edited_message != null) as $is_ed | {
   update_id: .update_id,
   is_edited: $is_ed,
