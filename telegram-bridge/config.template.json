@@ -21,6 +21,11 @@
     "ambient_buffer_enabled": true,
     "ambient_buffer_max_entries": 15
   },
+  "notifications": {
+    "default_chat_id": "",
+    "default_thread_id": null,
+    "quiet_hours": ""
+  },
   "hooks": {
     "on_record_script": ""
   },
