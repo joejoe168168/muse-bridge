@@ -184,6 +184,7 @@ if [[ -z "$offset" && "$SKIP_BACKLOG_FIRST_RUN" == "true" ]]; then
 fi
 messages="$(printf '%s' "$raw" | jq -c '[.result[] | select(.message != null or .edited_message != null) | (.message // .edited_message) as $msg | (.edited_message != null) as $is_ed | {
   update_id: .update_id,
+  tg_date: ($msg.date // null),
   is_edited: $is_ed,
   edit_date: ($msg.edit_date // null),
   message_id: $msg.message_id,
