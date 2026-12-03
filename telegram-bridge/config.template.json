@@ -11,6 +11,11 @@
     "mention_patterns": false,
     "per_group_policy": false
   },
+  "group_prefilter": {
+    "require_mention_default": true,
+    "ambient_buffer_enabled": true,
+    "ambient_buffer_max_entries": 15
+  },
   "hooks": {
     "on_record_script": ""
   },
