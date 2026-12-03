@@ -134,6 +134,8 @@ def main():
     ap.add_argument("--check", action="store_true")
     ap.add_argument("--record", action="store_true")
     ap.add_argument("--set-activation", choices=["always", "mention", "default"], default=None)
+    ap.add_argument("--archive-reset", action="store_true", help="archive current session, keep todos & carryover summary")
+    ap.add_argument("--carryover", default="", help="short cross-session memory note kept after --archive-reset")
     ap.add_argument("--chat-id", required=True)
     ap.add_argument("--thread-id", default=None)
     ap.add_argument("--message-id", default=None)
@@ -156,6 +158,32 @@ def main():
 
     tid = _normalize_thread_id(args.thread_id)
     path = state_path(state_dir, args.chat_id, tid)
+    if args.archive_reset:
+        with state_lock(path):
+            old_data = load(path) or new_state(args.chat_id, tid)
+            archive_key = f"{args.chat_id}-t{tid}" if tid is not None else str(args.chat_id)
+            archive_dir = os.path.join(os.path.dirname(state_dir), "archive", archive_key)
+            os.makedirs(archive_dir, exist_ok=True)
+            old_sid = old_data.get("session_id") or datetime.now(CST).strftime("%Y-%m-%d-%H%M%S")
+            arch_path = os.path.join(archive_dir, f"{old_sid}.json")
+            save(arch_path, old_data)
+            fresh = new_state(args.chat_id, tid)
+            fresh["todos"] = old_data.get("todos", [])
+            if old_data.get("activation_override"):
+                fresh["activation_override"] = old_data["activation_override"]
+            carry = (args.carryover or old_data.get("summary") or "").strip()
+            if carry:
+                fresh["carryover_summary"] = carry
+            fresh["session_id"] = datetime.now(CST).strftime("%Y-%m-%d-%H%M%S-tg")
+            save(path, fresh)
+        print(json.dumps({
+            "archived_to": arch_path,
+            "new_session_id": fresh["session_id"],
+            "kept_todos": len(fresh["todos"]),
+            "carryover_summary": fresh.get("carryover_summary", ""),
+        }, ensure_ascii=False))
+        return 0
+
     if args.set_activation:
         with state_lock(path):
             data = load(path) or new_state(args.chat_id, tid)
