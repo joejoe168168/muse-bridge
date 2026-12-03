@@ -23,6 +23,9 @@ BOT_USERNAME="YOUR_BOT_USERNAME"
 REQUIRE_MENTION_DEFAULT="true"
 AMBIENT_ENABLED="true"
 AMBIENT_MAX=15
+ACK_REACTIONS="true"
+ACTIVATION_TOGGLE="false"
+ALLOWED_UPDATES="message,callback_query,edited_message"
 
 if [[ -s "$CONFIG_FILE" ]]; then
   cfg_bot="$(jq -r '.bot_username // empty' "$CONFIG_FILE" 2>/dev/null || true)"
@@ -36,6 +39,12 @@ if [[ -s "$CONFIG_FILE" ]]; then
   cfg_max="$(jq -r '.group_prefilter.ambient_buffer_max_entries // 15' "$CONFIG_FILE" 2>/dev/null || printf '15')"
   if [[ "$cfg_max" =~ ^[0-9]+$ ]] && (( cfg_max > 0 )); then
     AMBIENT_MAX="$cfg_max"
+  fi
+  ACK_REACTIONS="$(jq -r 'if .features.ack_reactions == false then "false" else "true" end' "$CONFIG_FILE" 2>/dev/null || printf 'true')"
+  ACTIVATION_TOGGLE="$(jq -r 'if .features.activation_toggle == true then "true" else "false" end' "$CONFIG_FILE" 2>/dev/null || printf 'false')"
+  cfg_upd="$(jq -r 'if (.polling.allowed_updates | type) == "array" and (.polling.allowed_updates | length) > 0 then (.polling.allowed_updates | join(",")) else empty end' "$CONFIG_FILE" 2>/dev/null || true)"
+  if [[ -n "$cfg_upd" ]]; then
+    ALLOWED_UPDATES="$cfg_upd"
   fi
 fi
 
@@ -100,7 +109,19 @@ read_ambient_json() {
 }
 
 group_requires_mention() {
-  local cid="$1"
+  local cid="$1" tid="${2:-}"
+  if [[ "$ACTIVATION_TOGGLE" == "true" ]]; then
+    local st_file="$HOME/workspace/telegram-bridge/state/${cid}.json"
+    if [[ -n "$tid" && "$tid" != "null" ]]; then
+      st_file="$HOME/workspace/telegram-bridge/state/${cid}-t${tid}.json"
+    fi
+    if [[ -s "$st_file" ]]; then
+      local ov
+      ov="$(jq -r '.activation_override // empty' "$st_file" 2>/dev/null || true)"
+      if [[ "$ov" == "always" ]]; then printf 'false'; return 0; fi
+      if [[ "$ov" == "mention" ]]; then printf 'true'; return 0; fi
+    fi
+  fi
   if [[ -s "$CONFIG_FILE" ]]; then
     local val
     val="$(jq -r --arg cid "$cid" '
@@ -126,7 +147,7 @@ touch_heartbeat() {
 state="$(hook_state_get)"
 offset="$(printf '%s' "$state" | jq -r '.offset // empty')"
 
-args=(get-updates --timeout 25)
+args=(get-updates --timeout 25 --allowed-updates "$ALLOWED_UPDATES")
 if [[ -n "$offset" ]]; then
   args+=(--offset "$offset")
 fi
@@ -144,48 +165,50 @@ touch_heartbeat
 count="$(printf '%s' "$raw" | jq -r '.result | length' 2>/dev/null || printf '0')"
 
 if [[ "$count" != "0" ]]; then
-messages="$(printf '%s' "$raw" | jq -c '[.result[] | select(.message != null) | {
+messages="$(printf '%s' "$raw" | jq -c '[.result[] | select($msg != null or .edited_message != null) | ($msg // .edited_message) as $msg | (.edited_message != null) as $is_ed | {
   update_id: .update_id,
-  message_id: .message.message_id,
-  chat_id: .message.chat.id,
-  message_thread_id: (.message.message_thread_id // null),
-  from_id: .message.from.id,
-  from_username: (.message.from.username // ""),
-  from_first_name: (.message.from.first_name // ""),
-  from_is_bot: (.message.from.is_bot // false),
-  mentions_bot: (.message as $m | ((($m.text // "") + " " + ($m.caption // "")) | contains("@'"$BOT_USERNAME"'")) or ([($m.entities // [])[] | select(.type == "mention") | ($m.text // "")[.offset:(.offset + .length)]] + [($m.caption_entities // [])[] | select(.type == "mention") | ($m.caption // "")[.offset:(.offset + .length)]] | any(. == "@'"$BOT_USERNAME"'"))),
-  reply_to_bot: ((.message.reply_to_message.from.username // "") == "'"$BOT_USERNAME"'"),
-  reply_to_message_id: (.message.reply_to_message.message_id // null),
-  reply_to_from_username: (.message.reply_to_message.from.username // ""),
-  reply_to_from_first_name: (.message.reply_to_message.from.first_name // ""),
-  reply_to_is_bot: (.message.reply_to_message.from.is_bot // false),
-  reply_to_text: (.message.reply_to_message.text // .message.reply_to_message.caption // ""),
-  media_group_id: (.message.media_group_id // ""),
-  text: (.message.text // .message.caption // ""),
-  caption: (.message.caption // ""),
-  has_photo: (.message.photo != null),
-  photo_file_id: (if .message.photo then (.message.photo[-1].file_id) else "" end),
-  photo_count: (.message.photo // [] | length),
-  media_kind: (if .message.photo then "photo" elif .message.voice then "voice" elif .message.document then "document" elif .message.video then "video" elif .message.audio then "audio" elif .message.sticker then "sticker" elif .message.animation then "animation" elif .message.video_note then "video_note" elif (.message.text != null) then "text" elif (.message.new_chat_members != null or .message.left_chat_member != null or .message.new_chat_title != null or .message.pinned_message != null or .message.migrate_from_chat_id != null or .message.migrate_to_chat_id != null or .message.group_chat_created != null or .message.supergroup_chat_created != null or .message.forum_topic_created != null or .message.forum_topic_edited != null or .message.forum_topic_closed != null or .message.forum_topic_reopened != null or .message.video_chat_started != null or .message.video_chat_ended != null or .message.video_chat_participants_invited != null or .message.message_auto_delete_timer_changed != null or .message.chat_owner_left != null or .message.chat_owner_changed != null or .message.proximity_alert_triggered != null) then "service" else "none" end),
-  service_kind: (if .message.new_chat_members then "new_chat_members" elif .message.left_chat_member then "left_chat_member" elif .message.new_chat_title then "new_chat_title" elif .message.pinned_message then "pinned_message" elif .message.migrate_from_chat_id then "migrate_from_chat_id" elif .message.migrate_to_chat_id then "migrate_to_chat_id" elif .message.group_chat_created then "group_chat_created" elif .message.supergroup_chat_created then "supergroup_chat_created" elif (.message.forum_topic_created != null or .message.forum_topic_edited != null or .message.forum_topic_closed != null or .message.forum_topic_reopened != null or .message.video_chat_started != null or .message.video_chat_ended != null or .message.video_chat_participants_invited != null or .message.message_auto_delete_timer_changed != null or .message.chat_owner_left != null or .message.chat_owner_changed != null or .message.proximity_alert_triggered != null) then "other" else "" end),
-  new_chat_members: ((.message.new_chat_members // []) | map({id: .id, username: (.username // ""), first_name: (.first_name // ""), is_bot: (.is_bot // false)})),
-  migrate_from_chat_id: (.message.migrate_from_chat_id // null),
-  migrate_to_chat_id: (.message.migrate_to_chat_id // null),
-  sticker_file_id: (.message.sticker.file_id // ""),
-  sticker_emoji: (.message.sticker.emoji // ""),
-  sticker_set_name: (.message.sticker.set_name // ""),
-  animation_file_id: (.message.animation.file_id // ""),
-  video_note_file_id: (.message.video_note.file_id // ""),
-  video_note_duration: (.message.video_note.duration // 0),
-  voice_file_id: (.message.voice.file_id // ""),
-  voice_duration: (.message.voice.duration // 0),
-  document_file_id: (.message.document.file_id // ""),
-  document_file_name: (.message.document.file_name // ""),
-  document_mime_type: (.message.document.mime_type // ""),
-  video_file_id: (.message.video.file_id // ""),
-  audio_file_id: (.message.audio.file_id // ""),
-  audio_duration: (.message.audio.duration // 0),
-  file_name: (.message.document.file_name // .message.audio.file_name // .message.audio.title // "")
+  is_edited: $is_ed,
+  edit_date: ($msg.edit_date // null),
+  message_id: $msg$msg_id,
+  chat_id: $msg.chat.id,
+  message_thread_id: ($msg$msg_thread_id // null),
+  from_id: $msg.from.id,
+  from_username: ($msg.from.username // ""),
+  from_first_name: ($msg.from.first_name // ""),
+  from_is_bot: ($msg.from.is_bot // false),
+  mentions_bot: ($msg as $m | ((($m.text // "") + " " + ($m.caption // "")) | contains("@'"$BOT_USERNAME"'")) or ([($m.entities // [])[] | select(.type == "mention") | ($m.text // "")[.offset:(.offset + .length)]] + [($m.caption_entities // [])[] | select(.type == "mention") | ($m.caption // "")[.offset:(.offset + .length)]] | any(. == "@'"$BOT_USERNAME"'"))),
+  reply_to_bot: (($msg.reply_to_message.from.username // "") == "'"$BOT_USERNAME"'"),
+  reply_to_message_id: ($msg.reply_to_message$msg_id // null),
+  reply_to_from_username: ($msg.reply_to_message.from.username // ""),
+  reply_to_from_first_name: ($msg.reply_to_message.from.first_name // ""),
+  reply_to_is_bot: ($msg.reply_to_message.from.is_bot // false),
+  reply_to_text: ($msg.reply_to_message.text // $msg.reply_to_message.caption // ""),
+  media_group_id: ($msg.media_group_id // ""),
+  text: ($msg.text // $msg.caption // ""),
+  caption: ($msg.caption // ""),
+  has_photo: ($msg.photo != null),
+  photo_file_id: (if $msg.photo then ($msg.photo[-1].file_id) else "" end),
+  photo_count: ($msg.photo // [] | length),
+  media_kind: (if $msg.photo then "photo" elif $msg.voice then "voice" elif $msg.document then "document" elif $msg.video then "video" elif $msg.audio then "audio" elif $msg.sticker then "sticker" elif $msg.animation then "animation" elif $msg.video_note then "video_note" elif ($msg.text != null) then "text" elif ($msg.new_chat_members != null or $msg.left_chat_member != null or $msg.new_chat_title != null or $msg.pinned_message != null or $msg.migrate_from_chat_id != null or $msg.migrate_to_chat_id != null or $msg.group_chat_created != null or $msg.supergroup_chat_created != null or $msg.forum_topic_created != null or $msg.forum_topic_edited != null or $msg.forum_topic_closed != null or $msg.forum_topic_reopened != null or $msg.video_chat_started != null or $msg.video_chat_ended != null or $msg.video_chat_participants_invited != null or $msg$msg_auto_delete_timer_changed != null or $msg.chat_owner_left != null or $msg.chat_owner_changed != null or $msg.proximity_alert_triggered != null) then "service" else "none" end),
+  service_kind: (if $msg.new_chat_members then "new_chat_members" elif $msg.left_chat_member then "left_chat_member" elif $msg.new_chat_title then "new_chat_title" elif $msg.pinned_message then "pinned_message" elif $msg.migrate_from_chat_id then "migrate_from_chat_id" elif $msg.migrate_to_chat_id then "migrate_to_chat_id" elif $msg.group_chat_created then "group_chat_created" elif $msg.supergroup_chat_created then "supergroup_chat_created" elif ($msg.forum_topic_created != null or $msg.forum_topic_edited != null or $msg.forum_topic_closed != null or $msg.forum_topic_reopened != null or $msg.video_chat_started != null or $msg.video_chat_ended != null or $msg.video_chat_participants_invited != null or $msg$msg_auto_delete_timer_changed != null or $msg.chat_owner_left != null or $msg.chat_owner_changed != null or $msg.proximity_alert_triggered != null) then "other" else "" end),
+  new_chat_members: (($msg.new_chat_members // []) | map({id: .id, username: (.username // ""), first_name: (.first_name // ""), is_bot: (.is_bot // false)})),
+  migrate_from_chat_id: ($msg.migrate_from_chat_id // null),
+  migrate_to_chat_id: ($msg.migrate_to_chat_id // null),
+  sticker_file_id: ($msg.sticker.file_id // ""),
+  sticker_emoji: ($msg.sticker.emoji // ""),
+  sticker_set_name: ($msg.sticker.set_name // ""),
+  animation_file_id: ($msg.animation.file_id // ""),
+  video_note_file_id: ($msg.video_note.file_id // ""),
+  video_note_duration: ($msg.video_note.duration // 0),
+  voice_file_id: ($msg.voice.file_id // ""),
+  voice_duration: ($msg.voice.duration // 0),
+  document_file_id: ($msg.document.file_id // ""),
+  document_file_name: ($msg.document.file_name // ""),
+  document_mime_type: ($msg.document.mime_type // ""),
+  video_file_id: ($msg.video.file_id // ""),
+  audio_file_id: ($msg.audio.file_id // ""),
+  audio_duration: ($msg.audio.duration // 0),
+  file_name: ($msg.document.file_name // $msg.audio.file_name // $msg.audio.title // "")
 }]')"
 
 callbacks="$(printf '%s' "$raw" | jq -c '[.result[] | select(.callback_query != null) | {
@@ -208,10 +231,10 @@ seen_keys="$(
   ) 9>"$LOCK_FILE"
 )"
 new_messages="$(printf '%s' "$messages" | jq -c --argjson seen "$seen_keys" \
-  '[.[] | select((("m:" + (.chat_id|tostring) + ":" + (.message_id|tostring)) as $k | ($seen | index($k)) | not)) ]')"
+  '[.[] | select((((if .is_edited then "e:" + (.chat_id|tostring) + ":" + (.message_id|tostring) + ":" + ((.edit_date // .update_id)|tostring) else "m:" + (.chat_id|tostring) + ":" + (.message_id|tostring) end)) as $k | ($seen | index($k)) | not)) ]')"
 new_callbacks="$(printf '%s' "$callbacks" | jq -c --argjson seen "$seen_keys" \
   '[.[] | select((("cb:" + .callback_id) as $k | ($seen | index($k)) | not)) ]')"
-new_msg_keys="$(printf '%s' "$new_messages" | jq -c '[.[] | "m:" + (.chat_id|tostring) + ":" + (.message_id|tostring)]')"
+new_msg_keys="$(printf '%s' "$new_messages" | jq -c '[.[] | (if .is_edited then "e:" + (.chat_id|tostring) + ":" + (.message_id|tostring) + ":" + ((.edit_date // .update_id)|tostring) else "m:" + (.chat_id|tostring) + ":" + (.message_id|tostring) end)]')"
 new_cb_keys="$(printf '%s' "$new_callbacks" | jq -c '[.[] | "cb:" + .callback_id]')"
 all_new_keys="$(jq -cn --argjson a "$new_msg_keys" --argjson b "$new_cb_keys" '$a + $b')"
 if [[ "$(printf '%s' "$all_new_keys" | jq -r 'length')" != "0" ]]; then
@@ -234,12 +257,17 @@ if [[ "$(printf '%s' "$new_messages" | jq -r 'length')" != "0" ]]; then
 
     keep=1
     if (( is_group == 1 )); then
-      req_m="$(group_requires_mention "$cid")"
+      req_m="$(group_requires_mention "$cid" "$tid")"
       if [[ "$req_m" == "true" ]]; then
         m_bot="$(printf '%s' "$msg_line" | jq -r '.mentions_bot')"
         r_bot="$(printf '%s' "$msg_line" | jq -r '.reply_to_bot')"
         m_kind="$(printf '%s' "$msg_line" | jq -r '.media_kind')"
-        if [[ "$m_bot" != "true" && "$r_bot" != "true" && "$m_kind" != "service" ]]; then
+        m_text="$(printf '%s' "$msg_line" | jq -r '.text // ""')"
+        is_act_cmd=0
+        if [[ "$m_text" == "/activation"* && ( "$m_text" == *"@$BOT_USERNAME"* || "$m_text" != *"@"* ) ]]; then
+          is_act_cmd=1
+        fi
+        if [[ "$m_bot" != "true" && "$r_bot" != "true" && "$m_kind" != "service" && "$is_act_cmd" != "1" ]]; then
           keep=0
         fi
       fi
@@ -338,6 +366,12 @@ if [[ "$(printf '%s' "$new_messages" | jq -r 'length')" != "0" ]]; then
       python3 "$HELPER" send-chat-action --chat-id "$cid" --action typing >/dev/null 2>&1 || true
     fi
   done < <(printf '%s' "$new_messages" | jq -r 'unique_by([.chat_id, .message_thread_id])[] | "\(.chat_id)\t\(.message_thread_id // "")"')
+  if [[ "$ACK_REACTIONS" == "true" ]]; then
+    while IFS=$'	' read -r cid mid; do
+      [[ -n "$cid" && -n "$mid" ]] || continue
+      python3 "$HELPER" react --chat-id "$cid" --message-id "$mid" --emoji "👀" >/dev/null 2>&1 || true
+    done < <(printf '%s' "$new_messages" | jq -r '.[] | select(.media_kind != "service") | "\(.chat_id)\t\(.message_id)"')
+  fi
 fi
 
 new_offset="$(printf '%s' "$raw" | jq -r '([.result[].update_id] | max) + 1')"
