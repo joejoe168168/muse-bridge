@@ -133,9 +133,10 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--check", action="store_true")
     ap.add_argument("--record", action="store_true")
+    ap.add_argument("--set-activation", choices=["always", "mention", "default"], default=None)
     ap.add_argument("--chat-id", required=True)
     ap.add_argument("--thread-id", default=None)
-    ap.add_argument("--message-id", required=True)
+    ap.add_argument("--message-id", default=None)
     ap.add_argument("--role", choices=["user", "assistant"])
     ap.add_argument("--text", default="")
     ap.add_argument("--from-id", default="")
@@ -155,6 +156,25 @@ def main():
 
     tid = _normalize_thread_id(args.thread_id)
     path = state_path(state_dir, args.chat_id, tid)
+    if args.set_activation:
+        with state_lock(path):
+            data = load(path) or new_state(args.chat_id, tid)
+            if tid is not None:
+                data["message_thread_id"] = tid
+            if args.set_activation == "default":
+                data.pop("activation_override", None)
+            else:
+                data["activation_override"] = args.set_activation
+            save(path, data)
+        print(json.dumps({
+            "chat_id": int(args.chat_id),
+            "thread_id": tid,
+            "activation_override": data.get("activation_override"),
+        }))
+        return 0
+
+    if not args.message_id:
+        ap.error("--message-id is required for --check / --record")
     key = f"m:{args.chat_id}:{args.message_id}"
 
     if args.check:
