@@ -45,7 +45,7 @@ Confirm `ok: true` and capture the bot's `username`.
 1. Copy helper scripts and set executable permissions:
 ```bash
 cp hooks/telegram-bridge.template.sh ~/hooks/scripts/telegram-bridge.sh
-cp telegram-bridge/bin/{warm-wait.sh,ack-batch.sh,record-state.py,progress-draft.py,watchdog.sh} ~/workspace/telegram-bridge/bin/
+cp telegram-bridge/bin/{warm-wait.sh,ack-batch.sh,release-batch.sh,record-state.py,progress-draft.py,doctor.sh,prune-media.sh,watchdog.sh} ~/workspace/telegram-bridge/bin/
 chmod +x ~/hooks/scripts/telegram-bridge.sh ~/workspace/telegram-bridge/bin/*
 ```
 2. Create `~/workspace/telegram-bridge/config.json` from `telegram-bridge/config.template.json` (`chmod 600`):
@@ -67,6 +67,11 @@ python3 ~/workspace/custom-connectors/custom.telegram-bot/bin/telegram_bot.py se
 ```bash
 python3 ~/workspace/custom-connectors/custom.telegram-bot/bin/telegram_bot.py send-message \
   --chat-id <OWNER_CHAT_ID> --markdown --text "✅ **Telegram Muse Bridge v1.1.0** is ready!"
+```
+
+5. Run the built-in health check to verify everything is green:
+```bash
+bash ~/workspace/telegram-bridge/bin/doctor.sh
 ```
 
 ## Step 5 — Optional Multi-Bot Group & Plugins
