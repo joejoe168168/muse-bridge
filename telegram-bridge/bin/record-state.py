@@ -1,36 +1,59 @@
 #!/usr/bin/env python3
-"""Per-chat state bookkeeping for the Telegram bridge (worker-side).
+"""Per-chat / per-topic state bookkeeping for the Telegram bridge (worker-side).
 
 Usage:
-  record-state.py --check --chat-id <id> --message-id <id>
+  record-state.py --check --chat-id <id> [--thread-id <tid>] --message-id <id>
       Exit 0 if m:<chat_id>:<message_id> is already in handled_message_ids,
       exit 1 if not.
-  record-state.py --record --chat-id <id> --message-id <id> --role user|assistant
-      --text <text> [--from-id <id>] [--from-first-name <name>]
-      [--reply-message-id <id>]
+  record-state.py --record --chat-id <id> [--thread-id <tid>] --message-id <id>
+      --role user|assistant --text <text> [--from-id <id>]
+      [--from-first-name <name>] [--reply-message-id <id>]
       Append the handled key (deduped, last 50 kept) and a recent_turns
-      entry (last 100 kept). Creates the state file with a minimal schema
-      if it does not exist yet.
-
-State files live in $HOME/workspace/telegram-bridge/state/<chat_id>.json
-(0700 dir, 0600 files, atomic tmp+rename writes). --state-dir overrides
-the directory (used by the harness).
+      entry (last 100 kept). Uses fcntl.flock for concurrency safety and
+      supports an optional, disabled-by-default post-record hook script from
+      config.json (hooks.on_record_script).
 """
 import argparse
+import fcntl
 import json
 import os
+import subprocess
 import sys
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 
 CST = timezone(timedelta(hours=8))
 
 
-def state_path(state_dir, chat_id):
-    return os.path.join(state_dir, "%s.json" % chat_id)
+def _normalize_thread_id(thread_id):
+    if thread_id is None:
+        return None
+    s = str(thread_id).strip()
+    if not s or s.lower() == "null":
+        return None
+    return int(s)
 
 
-def load(state_dir, chat_id):
-    path = state_path(state_dir, chat_id)
+def state_path(state_dir, chat_id, thread_id=None):
+    tid = _normalize_thread_id(thread_id)
+    if tid is not None:
+        return os.path.join(state_dir, f"{chat_id}-t{tid}.json")
+    return os.path.join(state_dir, f"{chat_id}.json")
+
+
+@contextmanager
+def state_lock(path):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    lock_path = path + ".lock"
+    with open(lock_path, "a+", encoding="utf-8") as lock_fh:
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+
+
+def load(path):
     try:
         with open(path, encoding="utf-8") as fh:
             return json.load(fh)
@@ -38,28 +61,32 @@ def load(state_dir, chat_id):
         return None
 
 
-def save(state_dir, chat_id, data):
+def save(path, data):
+    state_dir = os.path.dirname(path)
     os.makedirs(state_dir, exist_ok=True)
     try:
         os.chmod(state_dir, 0o700)
     except OSError:
         pass
-    path = state_path(state_dir, chat_id)
-    tmp = "%s.tmp.%d" % (path, os.getpid())
+    tmp = f"{path}.tmp.{os.getpid()}"
     with open(tmp, "w", encoding="utf-8") as fh:
         json.dump(data, fh, ensure_ascii=False, indent=2)
+        fh.flush()
+        os.fsync(fh.fileno())
     os.chmod(tmp, 0o600)
     os.replace(tmp, path)
 
 
-def new_state(chat_id):
+def new_state(chat_id, thread_id=None):
     now = datetime.now(CST).isoformat(timespec="seconds")
-    return {
+    tid = _normalize_thread_id(thread_id)
+    state = {
         "album_buffer": [],
         "approvals": [],
         "chat_id": int(chat_id),
+        "message_thread_id": tid,
         "chat_title": "",
-        "chat_type": "private",
+        "chat_type": "group" if str(chat_id).startswith("-") else "private",
         "last_error_reply_at": None,
         "recent_turns": [],
         "session_id": now[:10] + "-tg",
@@ -68,6 +95,38 @@ def new_state(chat_id):
         "todos": [],
         "handled_message_ids": [],
     }
+    return state
+
+
+def _fire_on_record_hook(config_path, event_payload):
+    """Optionally invoke user-configured post-record hook asynchronously."""
+    try:
+        if not os.path.isfile(config_path):
+            return
+        with open(config_path, encoding="utf-8") as fh:
+            cfg = json.load(fh)
+        script = ((cfg.get("hooks") or {}).get("on_record_script") or "").strip()
+        if not script:
+            return
+        script = os.path.expanduser(script)
+        if not os.path.isfile(script):
+            return
+        agent_name = (cfg.get("agent_name") or cfg.get("bot_username") or "").strip()
+        if agent_name:
+            event_payload["agent_name"] = agent_name
+        proc = subprocess.Popen(
+            [script],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        if proc.stdin:
+            proc.stdin.write(json.dumps(event_payload, ensure_ascii=False).encode("utf-8"))
+            proc.stdin.close()
+    except Exception:
+        # Never let an optional external hook break bridge bookkeeping.
+        pass
 
 
 def main():
@@ -75,6 +134,7 @@ def main():
     ap.add_argument("--check", action="store_true")
     ap.add_argument("--record", action="store_true")
     ap.add_argument("--chat-id", required=True)
+    ap.add_argument("--thread-id", default=None)
     ap.add_argument("--message-id", required=True)
     ap.add_argument("--role", choices=["user", "assistant"])
     ap.add_argument("--text", default="")
@@ -82,45 +142,77 @@ def main():
     ap.add_argument("--from-first-name", default="")
     ap.add_argument("--reply-message-id", default="")
     ap.add_argument("--state-dir", default=None)
+    ap.add_argument("--config", default=None)
     args = ap.parse_args()
 
-    state_dir = args.state_dir or os.path.join(
+    base_dir = os.path.join(
         os.environ.get("HOME", "/home/hatch"),
-        "workspace", "telegram-bridge", "state",
+        "workspace",
+        "telegram-bridge",
     )
-    key = "m:%s:%s" % (args.chat_id, args.message_id)
+    state_dir = args.state_dir or os.path.join(base_dir, "state")
+    config_path = args.config or os.path.join(base_dir, "config.json")
+
+    tid = _normalize_thread_id(args.thread_id)
+    path = state_path(state_dir, args.chat_id, tid)
+    key = f"m:{args.chat_id}:{args.message_id}"
 
     if args.check:
-        data = load(state_dir, args.chat_id)
-        handled = (data or {}).get("handled_message_ids", []) or []
-        return 0 if key in handled else 1
+        with state_lock(path):
+            data = load(path)
+            handled = (data or {}).get("handled_message_ids", []) or []
+            return 0 if key in handled else 1
 
     if args.record:
         if args.role is None:
             ap.error("--record requires --role")
-        data = load(state_dir, args.chat_id) or new_state(args.chat_id)
-        handled = data.get("handled_message_ids", []) or []
-        if key not in handled:
-            handled.append(key)
-        data["handled_message_ids"] = handled[-50:]
-        entry = {
-            "at": datetime.now(CST).isoformat(timespec="seconds"),
-            "message_id": int(args.reply_message_id)
-            if args.reply_message_id
-            else int(args.message_id),
-            "role": args.role,
-            "text": args.text,
-        }
-        if args.role == "user":
-            if args.from_id:
-                entry["from_id"] = int(args.from_id)
-            if args.from_first_name:
-                entry["from_first_name"] = args.from_first_name
-        turns = data.get("recent_turns", []) or []
-        turns.append(entry)
-        data["recent_turns"] = turns[-100:]
-        save(state_dir, args.chat_id, data)
-        print(json.dumps({"handled": key, "turns": len(data["recent_turns"])}))
+        with state_lock(path):
+            data = load(path) or new_state(args.chat_id, tid)
+            if tid is not None:
+                data["message_thread_id"] = tid
+            handled = data.get("handled_message_ids", []) or []
+            if key not in handled:
+                handled.append(key)
+            data["handled_message_ids"] = handled[-50:]
+            entry = {
+                "at": datetime.now(CST).isoformat(timespec="seconds"),
+                "message_id": int(args.reply_message_id)
+                if args.reply_message_id
+                else int(args.message_id),
+                "role": args.role,
+                "text": args.text,
+            }
+            if args.role == "user":
+                if args.from_id:
+                    entry["from_id"] = int(args.from_id)
+                if args.from_first_name:
+                    entry["from_first_name"] = args.from_first_name
+            turns = data.get("recent_turns", []) or []
+            turns.append(entry)
+            data["recent_turns"] = turns[-100:]
+            save(path, data)
+            turn_count = len(data["recent_turns"])
+
+        _fire_on_record_hook(
+            config_path,
+            {
+                "event": "turn_recorded",
+                "chat_id": int(args.chat_id),
+                "message_thread_id": tid,
+                "source_message_id": int(args.message_id),
+                "entry": entry,
+            },
+        )
+        print(
+            json.dumps(
+                {
+                    "handled": key,
+                    "thread_id": tid,
+                    "state_file": os.path.basename(path),
+                    "turns": turn_count,
+                }
+            )
+        )
         return 0
 
     ap.error("specify --check or --record")
