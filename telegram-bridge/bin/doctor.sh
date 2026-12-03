@@ -75,6 +75,14 @@ else
   warn "no heartbeat.json yet (bridge has not polled)"
 fi
 
+# 3b. Latency summary (if metrics.jsonl exists)
+METRICS_FILE="$BASE_DIR/queue/metrics.jsonl"
+METRICS_BIN="$BASE_DIR/bin/metrics.py"
+if [[ -s "$METRICS_FILE" && -f "$METRICS_BIN" ]]; then
+  msum="$(python3 "$METRICS_BIN" --metrics-file "$METRICS_FILE" summary --window 50 2>/dev/null || true)"
+  if [[ -n "$msum" ]]; then ok "latency (last 50): $msum"; fi
+fi
+
 # 4. Live Telegram get-me probe (skipped with --offline)
 if (( OFFLINE == 0 )); then
   if [[ -f "$HELPER" ]]; then
