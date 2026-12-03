@@ -56,6 +56,13 @@ PENDING="$QUEUE_DIR/pending.json"
 SEEN="$QUEUE_DIR/seen.json"
 HEARTBEAT="$QUEUE_DIR/heartbeat.json"
 LOCK_FILE="$QUEUE_DIR/.queue.lock"
+WATCH_LOCK="$QUEUE_DIR/.watch.lock"
+
+# Prevent overlapping getUpdates pollers (eliminates Telegram 409 Conflict).
+exec 8>"$WATCH_LOCK"
+if ! flock -n 8; then
+  silent "poller already running"
+fi
 RECLAIM_SECS=600
 
 for f in "$PENDING" "$SEEN"; do
