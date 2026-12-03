@@ -6,6 +6,18 @@
 
 > 这份仓库分享的是**完整方法与通用脚本模板**，不是某个托管 Bot。按下面步骤建自己的 Bot、替换配置即可复用。
 
+[![CI](https://github.com/z1010223zero-pixel/telegram-muse-bridge/actions/workflows/ci.yml/badge.svg)](https://github.com/z1010223zero-pixel/telegram-muse-bridge/actions/workflows/ci.yml)
+
+## 一句话让 Muse 自动部署
+
+把下面这句话直接发给你的 Meta Muse：
+
+```text
+帮我用 https://github.com/z1010223zero-pixel/telegram-muse-bridge 把 Telegram 接入你，按仓库根目录的 AGENTS.md 自动完成部署。
+```
+
+Muse 会自动读取 [`AGENTS.md`](AGENTS.md) 完成脚本拷贝、权限配置与 Hook 安装，你只需要在 `@BotFather` 建好 Bot 并把 Token 填入连接器界面即可。
+
 ## 与 MCP / Webhook 方案对比
 
 | 能力 | **telegram-muse-bridge（本仓库）** | 远程 MCP 连接器 | 传统 Webhook Bot |
