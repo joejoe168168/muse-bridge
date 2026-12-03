@@ -45,7 +45,7 @@ Confirm `ok: true` and capture the bot's `username`.
 1. Copy helper scripts and set executable permissions:
 ```bash
 cp hooks/telegram-bridge.template.sh ~/hooks/scripts/telegram-bridge.sh
-cp telegram-bridge/bin/{warm-wait.sh,ack-batch.sh,release-batch.sh,record-state.py,progress-draft.py,doctor.sh,prune-media.sh,watchdog.sh} ~/workspace/telegram-bridge/bin/
+cp telegram-bridge/bin/{warm-wait.sh,ack-batch.sh,release-batch.sh,record-state.py,progress-draft.py,doctor.sh,prune-media.sh,notify.py,metrics.py,media-fetch.py,watchdog.sh} ~/workspace/telegram-bridge/bin/
 chmod +x ~/hooks/scripts/telegram-bridge.sh ~/workspace/telegram-bridge/bin/*
 ```
 2. Create `~/workspace/telegram-bridge/config.json` from `telegram-bridge/config.template.json` (`chmod 600`):
