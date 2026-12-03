@@ -32,6 +32,9 @@ class TestSyntaxAndTemplates(unittest.TestCase):
             REPO / "telegram-bridge/bin/warm-wait.sh",
             REPO / "telegram-bridge/bin/ack-batch.sh",
             REPO / "telegram-bridge/bin/watchdog.sh",
+            REPO / "telegram-bridge/bin/doctor.sh",
+            REPO / "telegram-bridge/bin/prune-media.sh",
+            REPO / "telegram-bridge/bin/release-batch.sh",
         ]
         for s in scripts:
             p = subprocess.run(["bash", "-n", str(s)], capture_output=True, text=True)
@@ -219,6 +222,74 @@ class TestQueueAndPollBridge(unittest.TestCase):
         s = pd.render_draft("Build", ["Step 1", "Step 2"], done_count=1, finished=False)
         self.assertIn("✓ Step 1", s)
         self.assertIn("▸ Step 2", s)
+
+
+    def test_ops_scripts_and_first_run_backlog(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1) release-batch.sh transitions inflight -> queued
+            qdir = Path(tmp) / "queue"
+            qdir.mkdir()
+            pending = qdir / "pending.json"
+            pending.write_text(json.dumps([
+                {"batch_id": "b_rel", "status": "inflight", "woken_at": 12345}
+            ]))
+            env = dict(os.environ, TELEGRAM_BRIDGE_QUEUE_DIR=str(qdir))
+            subprocess.run(["bash", str(REPO / "telegram-bridge/bin/release-batch.sh"), "b_rel"], env=env, check=True)
+            after = json.loads(pending.read_text())
+            self.assertEqual(after[0]["status"], "queued")
+            self.assertIsNone(after[0]["woken_at"])
+
+            # 2) doctor.sh --offline exits 0 when config + fresh heartbeat exist
+            (Path(tmp) / "config.json").write_text('{"bot_username":"demo"}')
+            os.chmod(Path(tmp) / "config.json", 0o600)
+            (qdir / "heartbeat.json").write_text(json.dumps({"ts": int(__import__("time").time())}))
+            doc = subprocess.run(
+                ["bash", str(REPO / "telegram-bridge/bin/doctor.sh"), "--offline", "--base-dir", tmp],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(doc.returncode, 0, doc.stdout + doc.stderr)
+
+            # 3) prune-media.sh deletes old file and keeps fresh file
+            mdir = Path(tmp) / "media"
+            mdir.mkdir()
+            old_f = mdir / "old.jpg"
+            new_f = mdir / "new.jpg"
+            old_f.write_bytes(b"123456")
+            new_f.write_bytes(b"789")
+            old_ts = __import__("time").time() - 20 * 86400
+            os.utime(old_f, (old_ts, old_ts))
+            pr = subprocess.run(
+                ["bash", str(REPO / "telegram-bridge/bin/prune-media.sh"), "--days", "14", "--media-dir", str(mdir)],
+                capture_output=True, text=True, check=True,
+            )
+            pr_res = json.loads(pr.stdout)
+            self.assertEqual(pr_res["deleted"], 1)
+            self.assertFalse(old_f.exists())
+            self.assertTrue(new_f.exists())
+
+            # 4) First-run backlog guard skips waking when offset is empty
+            home = Path(tmp) / "home"
+            (home / "workspace/telegram-bridge").mkdir(parents=True)
+            (home / "workspace/custom-connectors/custom.telegram-bot/bin").mkdir(parents=True)
+            (home / "workspace/telegram-bridge/config.json").write_text('{"bot_username":"demo","queue":{"skip_backlog_on_first_run":true}}')
+            mh = home / "workspace/custom-connectors/custom.telegram-bot/bin/telegram_bot.py"
+            mh.write_text('#!/usr/bin/env python3\nimport os, sys\nprint(open(os.environ["MOCK_UPDATES_FILE"]).read())\n')
+            os.chmod(mh, 0o755)
+            rt = Path(tmp) / "rt.sh"
+            sf = Path(tmp) / "st.json"
+            sf.write_text('{"allowlist":[1]}')
+            wk = Path(tmp) / "wk.json"
+            rt.write_text(f'hook_state_get() {{ cat "{sf}"; }}\nhook_state_set() {{ printf "%s" "$1" > "{sf}"; }}\nlog() {{ :; }}\nsilent() {{ exit 0; }}\nwake() {{ printf "%s" "$2" > "{wk}"; exit 0; }}\n')
+            uf = Path(tmp) / "u.json"
+            uf.write_text(json.dumps({"ok": True, "result": [{"update_id": 99, "message": {"message_id": 1, "chat": {"id": 1}, "from": {"id": 1}, "text": "old"}}]}))
+            p = subprocess.run(
+                ["bash", str(REPO / "hooks/telegram-bridge.template.sh")],
+                env=dict(os.environ, HOME=str(home), HATCH_HOOK_RUNTIME=str(rt), MOCK_UPDATES_FILE=str(uf)),
+                capture_output=True, text=True,
+            )
+            self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertFalse(wk.exists())
+            self.assertEqual(json.loads(sf.read_text())["offset"], 100)
 
 
 if __name__ == "__main__":
