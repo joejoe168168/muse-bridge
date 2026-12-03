@@ -22,6 +22,7 @@ Bridge your personal Muse AI assistant to Telegram with a bot you own. Tested on
 - **群与话题**：按 `message_thread_id` 分话题存状态，待办按话题隔离；可指定一个多 bot 协作群为例外（见下文）；策略开关默认全关（按群策略、昵称唤醒、会话级 `/activation`、自动重置会话）。
 - **落盘队列与去重（2026-11-17）**：消息先落盘到 `queue/pending.json` 才推进 offset，唤醒失败下一轮重唤；入站按消息 ID 去重，批次超 600 秒未确认自动重投，状态文件记 `handled_message_ids` 防重复回复，回复前先复查队列合并连发。
 - **发送幂等（2026-11-17）**：`send-message` / `send-approval` 支持 `--idempotency-key`，同一 key 24 小时内重复发送直接返回已存结果、不重复调 API，结果不明时重试也不会发两遍。
+- **P0/P1 硬化（2026-12-03）**：发送幂等账本加文件锁、429/网络错误自动重试、长消息分片逐片幂等、落盘队列 flock 互斥、warm-wait 并发保护，避免并发与重试下重复发送或丢消息。
 - **warm-wait 连续对话（2026-11-17）**：worker 改为 responder——能直接回的自己回，回完原地守 180 秒（总预算 600 秒），窗口内再发由热 worker 回、省重复冷启动；回调、桥命令、非文字、要查资料/购买/审核/长活的整批升级给主会话。首条仍冷启动。另有看门狗盯轮询心跳，停摆或恢复时才报信。
 
 ## 工作原理
@@ -126,6 +127,14 @@ python3 ~/workspace/custom-connectors/custom.telegram-bot/bin/telegram_bot.py ge
 | `remove-keyboard --chat-id --message-id` | 撤掉审核按钮，防重复点击 |
 | `set-commands / get-commands` | 注册 / 读回命令菜单 |
 | `react --chat-id --message-id [--emoji]` | 给消息加表情反应 |
+
+## 可选插件：Hindsight 同步
+
+`telegram-bridge/plugins/hindsight_sync.py` 是可选的 post-record 插件，**默认不启用**：只有在 `config.json` 里显式配置 `hooks.on_record_script` 指向它时，`record-state.py` 记账后才会异步触发。
+
+- **触发条件**：只同步含 GitHub 仓库链接、或带归档标签（默认 `#归档`、`#archive`、`#项目`、`#推文`、`#视频`、`[归档]`）的轮次，普通闲聊不同步。
+- **配置**：环境变量优先，也可写 `~/.config/telegram-muse-bridge/hindsight.json`。`HINDSIGHT_API_URL`（必填）、`HINDSIGHT_BANK_ID`（必填）、`HINDSIGHT_API_KEY`（可选）、`HINDSIGHT_AGENT_NAME`（可选）、`HINDSIGHT_SYNC_TAGS`（可选，逗号分隔）、`HINDSIGHT_ASYNC`（默认 true）。
+- 不配置、不填凭据就完全不生效，不影响桥本身运行。
 
 ## 安全说明
 
