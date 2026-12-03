@@ -4,11 +4,24 @@
 
 **Connect your Meta Muse AI agent to Telegram using a bot you own — zero webhook, no public server, long-polling, `warm-wait` low-latency replies, and zero-token multi-bot group filtering.**
 
+[![CI](https://github.com/z1010223zero-pixel/telegram-muse-bridge/actions/workflows/ci.yml/badge.svg)](https://github.com/z1010223zero-pixel/telegram-muse-bridge/actions/workflows/ci.yml)
 ![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)
 ![Python 3.9+](https://img.shields.io/badge/Python-3.9%2B-green.svg)
 ![Zero Public Server](https://img.shields.io/badge/Deploy-No%20Public%20Server-orange.svg)
 
 > This repository shares a **reusable architecture, connector, hook templates, and helper scripts** for bridging [Meta Muse](https://muse.ai) to Telegram. Create your own bot with `@BotFather`, swap in your IDs, and run everything inside Muse's workspace — no external VPS, tunnel, or webhook required.
+
+---
+
+## One-Sentence Deploy in Meta Muse
+
+Send this message directly to your Meta Muse:
+
+```text
+Help me connect Telegram using https://github.com/z1010223zero-pixel/telegram-muse-bridge — follow AGENTS.md.
+```
+
+Muse reads [`AGENTS.md`](AGENTS.md) and sets up the scripts, permissions, hook, and config automatically; you only create your bot in `@BotFather` and paste the token into Muse's secure connector UI.
 
 ---
 
