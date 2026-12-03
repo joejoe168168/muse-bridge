@@ -6,14 +6,18 @@ from dynamic_credentials and placed into the /bot{}/ path segment, and
 Muse swaps in the real token only on egress to api.telegram.org.
 """
 import argparse
+import fcntl
+import html
 import json
 import mimetypes
 import os
+import re
 import sys
 import time
 import urllib.error
 import urllib.request
 import uuid
+from contextlib import contextmanager
 
 sys.path.insert(0, "/opt/muse/skills/custom-connector-setup/bin")
 from dynamic_credentials import dynamic_credential_entry, read_json_response
@@ -28,22 +32,38 @@ BASE = "https://api.telegram.org/bot{}/"
 TEXT_LIMIT = 4000
 MAX_UPLOAD_BYTES = 45 * 1024 * 1024
 
-# Idempotent sends (ilink retrofit, 2026-11-17): a local ledger of
-# (chat_id, idempotency_key) -> sent message_ids. A repeat send with the
-# same key within 24h returns the stored result without calling the API,
-# so a retry after an ambiguous failure never double-sends. The key is
-# caller-chosen; the bridge passes the source Telegram message_id.
-# Ledger lives outside the workspace so a workspace reset cannot wipe it;
-# override with TELEGRAM_SEND_LEDGER. File is 0600.
+# Retry policy for transient network errors and HTTP 429 rate limits.
+MAX_RETRIES = 3
+MAX_RETRY_AFTER_SECS = 30
+
+# Idempotent sends: a local ledger of (chat_id, idempotency_key) -> sent
+# message_ids. A repeat send with the same key within 24h returns the stored
+# result without calling the API, so a retry after an ambiguous failure never
+# double-sends. Ledger lives outside the workspace so a workspace reset cannot
+# wipe it; override with TELEGRAM_SEND_LEDGER. File is 0600.
 LEDGER_PATH = os.environ.get(
     "TELEGRAM_SEND_LEDGER",
     os.path.expanduser("~/.cache/telegram-send-ledger.json"),
 )
 LEDGER_TTL_SECS = 24 * 3600
-LEDGER_MAX_ENTRIES = 200
+LEDGER_MAX_ENTRIES = 500
 
 
-def _ledger_load():
+@contextmanager
+def _file_lock(path):
+    directory = os.path.dirname(path)
+    if directory:
+        os.makedirs(directory, exist_ok=True)
+    lock_path = path + ".lock"
+    with open(lock_path, "a+", encoding="utf-8") as lock_fh:
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+
+
+def _ledger_load_unlocked():
     try:
         with open(LEDGER_PATH, encoding="utf-8") as fh:
             data = json.load(fh)
@@ -54,7 +74,7 @@ def _ledger_load():
     return []
 
 
-def _ledger_save(entries):
+def _ledger_save_unlocked(entries):
     directory = os.path.dirname(LEDGER_PATH)
     if directory:
         os.makedirs(directory, exist_ok=True)
@@ -72,53 +92,95 @@ def _ledger_save(entries):
 
 def _ledger_lookup(chat_id, key):
     now = time.time()
-    for entry in _ledger_load():
-        if entry.get("chat_id") == str(chat_id) and entry.get("key") == key:
-            if now - entry.get("ts", 0) <= LEDGER_TTL_SECS:
-                return entry
+    with _file_lock(LEDGER_PATH):
+        for entry in _ledger_load_unlocked():
+            if entry.get("chat_id") == str(chat_id) and entry.get("key") == key:
+                if now - entry.get("ts", 0) <= LEDGER_TTL_SECS:
+                    return entry
     return None
 
 
 def _ledger_record(chat_id, key, message_ids):
     now = time.time()
-    entries = [
-        e
-        for e in _ledger_load()
-        if now - e.get("ts", 0) <= LEDGER_TTL_SECS
-        and not (e.get("chat_id") == str(chat_id) and e.get("key") == key)
-    ]
-    entries.append(
-        {
-            "chat_id": str(chat_id),
-            "key": key,
-            "message_ids": list(message_ids),
-            "ts": now,
-        }
-    )
-    _ledger_save(entries[-LEDGER_MAX_ENTRIES:])
-
-
-def send_message_once(chat_id, payload, idempotency_key=None):
-    """One sendMessage call with optional idempotency.
-
-    With a key, a repeat within 24h returns
-    {"ok": True, "duplicate": True, "message_id": ..., "message_ids": [...]}
-    without touching the API. Without a key, behaves exactly as before.
-    """
-    if idempotency_key:
-        hit = _ledger_lookup(chat_id, idempotency_key)
-        if hit is not None:
-            ids = hit.get("message_ids", [])
-            return {
-                "ok": True,
-                "duplicate": True,
-                "message_id": ids[0] if ids else None,
-                "message_ids": ids,
+    with _file_lock(LEDGER_PATH):
+        entries = [
+            e
+            for e in _ledger_load_unlocked()
+            if now - e.get("ts", 0) <= LEDGER_TTL_SECS
+            and not (e.get("chat_id") == str(chat_id) and e.get("key") == key)
+        ]
+        entries.append(
+            {
+                "chat_id": str(chat_id),
+                "key": key,
+                "message_ids": list(message_ids),
+                "ts": now,
             }
-    result = call("sendMessage", payload)
-    if idempotency_key and result.get("ok"):
-        _ledger_record(chat_id, idempotency_key, [result["result"]["message_id"]])
-    return result
+        )
+        _ledger_save_unlocked(entries[-LEDGER_MAX_ENTRIES:])
+
+
+def markdown_to_telegram_html(text):
+    """Convert common Markdown constructs into Telegram-safe HTML.
+
+    Preserves fenced code blocks, inline code, links, bold, italic,
+    strikethrough, and simple headings while escaping all raw HTML characters.
+    """
+    if not text:
+        return ""
+    placeholders = {}
+
+    def _stash(rendered):
+        token = f"\x00PH{len(placeholders)}\x00"
+        placeholders[token] = rendered
+        return token
+
+    # 1. Fenced code blocks ```lang\n...\n```
+    def _repl_fenced(m):
+        lang = (m.group(1) or "").strip()
+        code = html.escape(m.group(2))
+        if lang:
+            lang_safe = html.escape(lang, quote=True)
+            return _stash(f'<pre><code class="language-{lang_safe}">{code}</code></pre>')
+        return _stash(f"<pre><code>{code}</code></pre>")
+
+    out = re.sub(r"```([^\n`]*)\n([\s\S]*?)```", _repl_fenced, text)
+
+    # 2. Inline code `...`
+    def _repl_inline(m):
+        return _stash(f"<code>{html.escape(m.group(1))}</code>")
+
+    out = re.sub(r"`([^`\n]+)`", _repl_inline, out)
+
+    # 3. Escape remaining raw HTML characters
+    out = html.escape(out)
+
+    # 4. Links [label](https://...)
+    def _repl_link(m):
+        label = m.group(1)
+        url = m.group(2)
+        if not re.match(r"^https?://", url, re.IGNORECASE):
+            return m.group(0)
+        return _stash(f'<a href="{url}">{label}</a>')
+
+    out = re.sub(r"\[([^\]]+)\]\(([^)\s]+)\)", _repl_link, out)
+
+    # 5. Headings (# Title -> <b>Title</b>)
+    out = re.sub(r"(?m)^#{1,6}\s+(.+)$", r"<b>\1</b>", out)
+
+    # 6. Bold **text** and __text__
+    out = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", out)
+    out = re.sub(r"__(.+?)__", r"<b>\1</b>", out)
+
+    # 7. Strikethrough ~~text~~
+    out = re.sub(r"~~(.+?)~~", r"<s>\1</s>", out)
+
+    # 8. Italic *text* (avoid matching list bullets at line start)
+    out = re.sub(r"(?<!\*)\*(?!\s)(.+?)(?<!\s)\*(?!\*)", r"<i>\1</i>", out)
+
+    for token, rendered in placeholders.items():
+        out = out.replace(token, rendered)
+    return out
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -129,24 +191,107 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 def build_url(method):
     # Do NOT use url_with_surrogate_path_segment here. It percent-encodes
     # the surrogate colon, and then the egress swap does not match it and
-    # Telegram returns 404. Verified 2026-11-03: the raw surrogate in the
-    # /bot{}/ segment swaps correctly and getMe returns 200. The value
-    # placed here is only the hsurr: surrogate, never the real token.
+    # Telegram returns 404. The raw surrogate in /bot{}/ swaps correctly.
     entry = dynamic_credential_entry(CREDENTIAL)
     surrogate = str(entry["surrogate"]).strip()
     return (BASE + method).replace("{}", surrogate, 1)
 
 
-def call(method, payload=None):
+def _is_parse_error(result_or_body):
+    if isinstance(result_or_body, dict):
+        desc = str(result_or_body.get("description") or "").lower()
+        return result_or_body.get("error_code") == 400 and (
+            "parse entities" in desc or "can't find end of" in desc
+        )
+    text = str(result_or_body).lower()
+    return "parse entities" in text or "can't find end of" in text
+
+
+def call(method, payload=None, retries=None):
+    if retries is None:
+        retries = 0 if method == "getUpdates" else MAX_RETRIES
     url = build_url(method)
     data = None
     headers = {}
     if payload is not None:
         data = json.dumps(payload).encode("utf-8")
         headers["Content-Type"] = "application/json"
-    request = urllib.request.Request(url, data=data, headers=headers)
-    with urllib.request.build_opener(NoRedirect()).open(request, timeout=35) as resp:
-        return read_json_response(resp)
+
+    attempt = 0
+    while True:
+        request = urllib.request.Request(url, data=data, headers=headers)
+        try:
+            with urllib.request.build_opener(NoRedirect()).open(
+                request, timeout=35
+            ) as resp:
+                return read_json_response(resp)
+        except urllib.error.HTTPError as exc:
+            body_bytes = exc.read()
+            body_json = None
+            try:
+                body_json = json.loads(body_bytes.decode("utf-8", errors="replace"))
+            except ValueError:
+                body_json = None
+            if exc.code == 429 and attempt < retries:
+                retry_after = 1
+                if isinstance(body_json, dict):
+                    retry_after = int(
+                        (body_json.get("parameters") or {}).get("retry_after") or 1
+                    )
+                time.sleep(min(max(retry_after, 1), MAX_RETRY_AFTER_SECS))
+                attempt += 1
+                continue
+            if exc.code >= 500 and attempt < retries:
+                time.sleep(2 ** attempt)
+                attempt += 1
+                continue
+            if isinstance(body_json, dict):
+                return body_json
+            raise
+        except (urllib.error.URLError, TimeoutError, OSError):
+            if attempt < retries:
+                time.sleep(2 ** attempt)
+                attempt += 1
+                continue
+            raise
+
+
+def _call_with_parse_fallback(method, payload):
+    wire_payload = {k: v for k, v in payload.items() if not k.startswith("_")}
+    result = call(method, wire_payload)
+    if (
+        isinstance(result, dict)
+        and not result.get("ok")
+        and wire_payload.get("parse_mode")
+        and _is_parse_error(result)
+    ):
+        fallback = dict(wire_payload)
+        fallback.pop("parse_mode", None)
+        if "_plain_text" in payload:
+            fallback["text"] = payload["_plain_text"]
+        result = call(method, fallback)
+        if isinstance(result, dict):
+            result["parse_fallback"] = True
+        return result
+    return result
+
+
+def send_message_once(chat_id, payload, idempotency_key=None):
+    """One sendMessage call with optional idempotency."""
+    if idempotency_key:
+        hit = _ledger_lookup(chat_id, idempotency_key)
+        if hit is not None:
+            ids = hit.get("message_ids", [])
+            return {
+                "ok": True,
+                "duplicate": True,
+                "message_id": ids[0] if ids else None,
+                "message_ids": ids,
+            }
+    result = _call_with_parse_fallback("sendMessage", payload)
+    if idempotency_key and result.get("ok"):
+        _ledger_record(chat_id, idempotency_key, [result["result"]["message_id"]])
+    return result
 
 
 def build_file_url(file_path):
@@ -179,10 +324,7 @@ def download_file(file_id, out_path):
 
 
 def _split_keep(text, sep):
-    """Split text on sep, keeping sep attached to the end of each piece.
-
-    ''.join(pieces) == text always holds.
-    """
+    """Split text on sep, keeping sep attached to the end of each piece."""
     if not text:
         return []
     parts = text.split(sep)
@@ -193,12 +335,7 @@ def _split_keep(text, sep):
 
 
 def split_text(text, limit=TEXT_LIMIT):
-    """Split text into chunks of at most `limit` characters.
-
-    Preference order: paragraph breaks (\\n\\n), then single lines (\\n),
-    then a hard cut. Separators stay attached to the preceding chunk, so
-    ''.join(split_text(t, n)) == t and every chunk is <= n characters.
-    """
+    """Split text into chunks of at most `limit` characters."""
     if limit <= 0:
         raise ValueError("limit must be positive")
     if not text:
@@ -230,45 +367,97 @@ def split_text(text, limit=TEXT_LIMIT):
     return chunks
 
 
-def send_text(chat_id, text, reply_to_message_id=None, idempotency_key=None):
-    """Send a text message, auto-splitting overlong texts.
+def _prepare_text_payload(
+    chat_id,
+    plain_text,
+    reply_to_message_id=None,
+    message_thread_id=None,
+    parse_mode=None,
+    use_markdown=False,
+):
+    payload = {"chat_id": chat_id}
+    if use_markdown:
+        payload["text"] = markdown_to_telegram_html(plain_text)
+        payload["parse_mode"] = "HTML"
+        payload["_plain_text"] = plain_text
+    else:
+        payload["text"] = plain_text
+        if parse_mode and parse_mode != "plain":
+            payload["parse_mode"] = parse_mode
+            payload["_plain_text"] = plain_text
+    if reply_to_message_id is not None:
+        payload["reply_to_message_id"] = reply_to_message_id
+    if message_thread_id is not None:
+        payload["message_thread_id"] = message_thread_id
+    return payload
 
-    Short texts keep the original single sendMessage behaviour and return
-    its raw result. Overlong texts are sent chunk by chunk in order and
-    return a summary dict {ok, chunks, message_ids}. When
-    reply_to_message_id is given, only the first (or only) chunk quotes
-    that message. With idempotency_key, a repeat send within 24h returns
-    the stored result instead of re-sending (single-chunk path; a
-    multi-chunk send records only after ALL chunks succeed, so a retry
-    after a mid-split failure may duplicate already-sent chunks).
+
+def send_text(
+    chat_id,
+    text,
+    reply_to_message_id=None,
+    idempotency_key=None,
+    message_thread_id=None,
+    parse_mode=None,
+    use_markdown=False,
+):
+    """Send a text message, auto-splitting overlong texts with full idempotency.
+
+    Checks idempotency BEFORE splitting so retries of completed multi-chunk
+    sends never duplicate. Multi-chunk sends also record per-part keys so a
+    retry after a mid-split failure skips already-sent chunks.
     """
-    if idempotency_key and len(text) <= TEXT_LIMIT:
-        payload = {"chat_id": chat_id, "text": text}
-        if reply_to_message_id is not None:
-            payload["reply_to_message_id"] = reply_to_message_id
-        return send_message_once(chat_id, payload, idempotency_key)
+    if idempotency_key:
+        hit = _ledger_lookup(chat_id, idempotency_key)
+        if hit is not None:
+            ids = hit.get("message_ids", [])
+            return {
+                "ok": True,
+                "duplicate": True,
+                "chunks": len(ids),
+                "message_id": ids[0] if ids else None,
+                "message_ids": ids,
+            }
+
     chunks = split_text(text, TEXT_LIMIT)
     if len(chunks) <= 1:
-        payload = {"chat_id": chat_id, "text": text}
-        if reply_to_message_id is not None:
-            payload["reply_to_message_id"] = reply_to_message_id
-        return call("sendMessage", payload)
+        payload = _prepare_text_payload(
+            chat_id,
+            text,
+            reply_to_message_id=reply_to_message_id,
+            message_thread_id=message_thread_id,
+            parse_mode=parse_mode,
+            use_markdown=use_markdown,
+        )
+        return send_message_once(chat_id, payload, idempotency_key)
+
     message_ids = []
     for idx, chunk in enumerate(chunks):
-        payload = {"chat_id": chat_id, "text": chunk}
-        if idx == 0 and reply_to_message_id is not None:
-            payload["reply_to_message_id"] = reply_to_message_id
-        result = call("sendMessage", payload)
+        part_key = f"{idempotency_key}:part:{idx}" if idempotency_key else None
+        payload = _prepare_text_payload(
+            chat_id,
+            chunk,
+            reply_to_message_id=reply_to_message_id if idx == 0 else None,
+            message_thread_id=message_thread_id,
+            parse_mode=parse_mode,
+            use_markdown=use_markdown,
+        )
+        result = send_message_once(chat_id, payload, part_key)
         if not result.get("ok"):
-            raise RuntimeError(f"sendMessage chunk failed: {result}")
-        message_ids.append(result["result"]["message_id"])
+            raise RuntimeError(f"sendMessage chunk {idx} failed: {result}")
+        if result.get("duplicate"):
+            mid = result.get("message_id")
+        else:
+            mid = result["result"]["message_id"]
+        message_ids.append(mid)
+
     if idempotency_key:
         _ledger_record(chat_id, idempotency_key, message_ids)
     return {"ok": True, "chunks": len(chunks), "message_ids": message_ids}
 
 
 def call_multipart(method, fields, file_field, file_path):
-    """POST a multipart/form-data request with one file part."""
+    """POST a multipart/form-data request with one file part and retry support."""
     boundary = "----muse-tg-" + uuid.uuid4().hex
     body = bytearray()
     for name, value in fields.items():
@@ -295,15 +484,55 @@ def call_multipart(method, fields, file_field, file_path):
     body += f"--{boundary}--\r\n".encode("utf-8")
     url = build_url(method)
     headers = {"Content-Type": f"multipart/form-data; boundary={boundary}"}
-    request = urllib.request.Request(url, data=bytes(body), headers=headers)
-    with urllib.request.build_opener(NoRedirect()).open(
-        request, timeout=180
-    ) as resp:
-        return read_json_response(resp)
+    raw_body = bytes(body)
+
+    attempt = 0
+    while True:
+        request = urllib.request.Request(url, data=raw_body, headers=headers)
+        try:
+            with urllib.request.build_opener(NoRedirect()).open(
+                request, timeout=180
+            ) as resp:
+                return read_json_response(resp)
+        except urllib.error.HTTPError as exc:
+            body_bytes = exc.read()
+            body_json = None
+            try:
+                body_json = json.loads(body_bytes.decode("utf-8", errors="replace"))
+            except ValueError:
+                body_json = None
+            if exc.code == 429 and attempt < MAX_RETRIES:
+                retry_after = int(
+                    ((body_json or {}).get("parameters") or {}).get("retry_after") or 1
+                )
+                time.sleep(min(max(retry_after, 1), MAX_RETRY_AFTER_SECS))
+                attempt += 1
+                continue
+            if exc.code >= 500 and attempt < MAX_RETRIES:
+                time.sleep(2 ** attempt)
+                attempt += 1
+                continue
+            if isinstance(body_json, dict):
+                return body_json
+            raise
+        except (urllib.error.URLError, TimeoutError, OSError):
+            if attempt < MAX_RETRIES:
+                time.sleep(2 ** attempt)
+                attempt += 1
+                continue
+            raise
 
 
-def upload_file(method, file_field, chat_id, file_path, caption,
-                reply_to_message_id=None):
+def upload_file(
+    method,
+    file_field,
+    chat_id,
+    file_path,
+    caption,
+    reply_to_message_id=None,
+    message_thread_id=None,
+    extra_fields=None,
+):
     if not os.path.isfile(file_path):
         print(f"error: file not found: {file_path}", file=sys.stderr)
         sys.exit(2)
@@ -319,6 +548,10 @@ def upload_file(method, file_field, chat_id, file_path, caption,
         fields["caption"] = caption
     if reply_to_message_id is not None:
         fields["reply_to_message_id"] = reply_to_message_id
+    if message_thread_id is not None:
+        fields["message_thread_id"] = message_thread_id
+    if extra_fields:
+        fields.update(extra_fields)
     return call_multipart(method, fields, file_field, file_path)
 
 
@@ -336,36 +569,62 @@ def main():
     p_send.add_argument("--chat-id", required=True)
     p_send.add_argument("--text", required=True)
     p_send.add_argument("--reply-to-message-id", type=int, default=None)
-    p_send.add_argument("--idempotency-key", default=None,
-                        help="repeat sends with the same key return the "
-                        "stored result instead of re-sending (24h)")
+    p_send.add_argument("--message-thread-id", type=int, default=None)
+    p_send.add_argument(
+        "--parse-mode", choices=["plain", "HTML", "MarkdownV2"], default="plain"
+    )
+    p_send.add_argument(
+        "--markdown",
+        action="store_true",
+        help="convert common Markdown to Telegram HTML with plain-text fallback",
+    )
+    p_send.add_argument(
+        "--idempotency-key",
+        default=None,
+        help="repeat sends with the same key return the stored result instead of re-sending (24h)",
+    )
 
     p_action = sub.add_parser("send-chat-action")
     p_action.add_argument("--chat-id", required=True)
     p_action.add_argument("--action", default="typing")
+    p_action.add_argument("--message-thread-id", type=int, default=None)
 
     p_edit = sub.add_parser("edit-message")
     p_edit.add_argument("--chat-id", required=True)
     p_edit.add_argument("--message-id", required=True, type=int)
     p_edit.add_argument("--text", required=True)
+    p_edit.add_argument(
+        "--parse-mode", choices=["plain", "HTML", "MarkdownV2"], default="plain"
+    )
+    p_edit.add_argument("--markdown", action="store_true")
 
     p_sendfile = sub.add_parser("send-file")
     p_sendfile.add_argument("--chat-id", required=True)
     p_sendfile.add_argument("--path", required=True)
     p_sendfile.add_argument("--caption", default=None)
     p_sendfile.add_argument("--reply-to-message-id", type=int, default=None)
+    p_sendfile.add_argument("--message-thread-id", type=int, default=None)
 
     p_sendphoto = sub.add_parser("send-photo-file")
     p_sendphoto.add_argument("--chat-id", required=True)
     p_sendphoto.add_argument("--path", required=True)
     p_sendphoto.add_argument("--caption", default=None)
     p_sendphoto.add_argument("--reply-to-message-id", type=int, default=None)
+    p_sendphoto.add_argument("--message-thread-id", type=int, default=None)
+
+    p_sendvideo = sub.add_parser("send-video-file")
+    p_sendvideo.add_argument("--chat-id", required=True)
+    p_sendvideo.add_argument("--path", required=True)
+    p_sendvideo.add_argument("--caption", default=None)
+    p_sendvideo.add_argument("--reply-to-message-id", type=int, default=None)
+    p_sendvideo.add_argument("--message-thread-id", type=int, default=None)
 
     p_approval = sub.add_parser("send-approval")
     p_approval.add_argument("--chat-id", required=True)
     p_approval.add_argument("--text", required=True)
     p_approval.add_argument("--approval-id", required=True)
     p_approval.add_argument("--reply-to-message-id", type=int, default=None)
+    p_approval.add_argument("--message-thread-id", type=int, default=None)
     p_approval.add_argument("--idempotency-key", default=None)
 
     p_react = sub.add_parser("react")
@@ -402,14 +661,22 @@ def main():
         }
         if args.offset is not None:
             payload["offset"] = args.offset
-        result = call("getUpdates", payload)
+        result = call("getUpdates", payload, retries=0)
     elif args.command == "send-message":
-        result = send_text(args.chat_id, args.text, args.reply_to_message_id,
-                           args.idempotency_key)
-    elif args.command == "send-chat-action":
-        result = call(
-            "sendChatAction", {"chat_id": args.chat_id, "action": args.action}
+        result = send_text(
+            args.chat_id,
+            args.text,
+            reply_to_message_id=args.reply_to_message_id,
+            idempotency_key=args.idempotency_key,
+            message_thread_id=args.message_thread_id,
+            parse_mode=args.parse_mode,
+            use_markdown=args.markdown,
         )
+    elif args.command == "send-chat-action":
+        action_payload = {"chat_id": args.chat_id, "action": args.action}
+        if args.message_thread_id is not None:
+            action_payload["message_thread_id"] = args.message_thread_id
+        result = call("sendChatAction", action_payload)
     elif args.command == "edit-message":
         if len(args.text) > TEXT_LIMIT:
             print(
@@ -418,26 +685,46 @@ def main():
                 file=sys.stderr,
             )
             sys.exit(2)
-        result = call(
-            "editMessageText",
-            {
-                "chat_id": args.chat_id,
-                "message_id": args.message_id,
-                "text": args.text,
-            },
+        edit_payload = _prepare_text_payload(
+            args.chat_id,
+            args.text,
+            parse_mode=args.parse_mode,
+            use_markdown=args.markdown,
         )
+        edit_payload["message_id"] = args.message_id
+        result = _call_with_parse_fallback("editMessageText", edit_payload)
     elif args.command == "send-file":
         result = upload_file(
-            "sendDocument", "document", args.chat_id, args.path, args.caption,
+            "sendDocument",
+            "document",
+            args.chat_id,
+            args.path,
+            args.caption,
             args.reply_to_message_id,
+            args.message_thread_id,
         )
     elif args.command == "send-photo-file":
         result = upload_file(
-            "sendPhoto", "photo", args.chat_id, args.path, args.caption,
+            "sendPhoto",
+            "photo",
+            args.chat_id,
+            args.path,
+            args.caption,
             args.reply_to_message_id,
+            args.message_thread_id,
+        )
+    elif args.command == "send-video-file":
+        result = upload_file(
+            "sendVideo",
+            "video",
+            args.chat_id,
+            args.path,
+            args.caption,
+            args.reply_to_message_id,
+            args.message_thread_id,
+            extra_fields={"supports_streaming": "true"},
         )
     elif args.command == "send-approval":
-        # callback_data must be <=64 bytes; approval ids are kept short.
         reply_markup = {
             "inline_keyboard": [
                 [
@@ -459,8 +746,11 @@ def main():
         }
         if args.reply_to_message_id is not None:
             approval_payload["reply_to_message_id"] = args.reply_to_message_id
+        if args.message_thread_id is not None:
+            approval_payload["message_thread_id"] = args.message_thread_id
         result = send_message_once(
-            args.chat_id, approval_payload,
+            args.chat_id,
+            approval_payload,
             args.idempotency_key or f"approval:{args.approval_id}",
         )
     elif args.command == "react":
