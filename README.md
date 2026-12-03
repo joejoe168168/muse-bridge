@@ -24,6 +24,7 @@ Bridge your personal Muse AI assistant to Telegram with a bot you own. Tested on
 - **发送幂等（2026-11-17）**：`send-message` / `send-approval` 支持 `--idempotency-key`，同一 key 24 小时内重复发送直接返回已存结果、不重复调 API，结果不明时重试也不会发两遍。
 - **warm-wait 连续对话（2026-11-17）**：worker 改为 responder——能直接回的自己回，回完原地守 180 秒（总预算 600 秒），窗口内再发由热 worker 回、省重复冷启动；回调、桥命令、非文字、要查资料/购买/审核/长活的整批升级给主会话。首条仍冷启动。另有看门狗盯轮询心跳，停摆或恢复时才报信。
 - **群聊零 token 预过滤与 ambient 缓冲（2026-12-03）**：群里未 @ 本 bot、也未回复本 bot 的消息不再唤醒助手（`config.json` 的 `group_prefilter.require_mention_default`，默认开），只进每群一个的 ambient 环形缓冲（默认保留最近 15 条，`ambient_buffer_enabled` / `ambient_buffer_max_entries` 可调）；下次被 @ 时，这批上下文以 `ambient_context` 随唤醒一起带上，不用为了听群聊一直烧 token。回复其他 bot 的消息时，被回复原文以 `reply_to_text` 附带，跨 bot 对话不用猜上文。
+- **全量升级（2026-12-03）**：新增可编辑进度草稿 `telegram-bridge/bin/progress-draft.py`——长活只发一条状态消息、随步骤原地编辑（✓ 已完成 / ▸ 进行中 / ▢ 待办），不再刷屏发「处理中」；配置模板新增 `bot_username` / `agent_name` / `response_prefix`、`features.ack_reactions`、`polling.allowed_updates`（含 `edited_message`）等字段。
 
 ## 工作原理
 
@@ -59,6 +60,7 @@ Telegram <── telegram_bot.py (Bot API) ── 回复/发文件/审核按钮 
     └── bin/
         ├── warm-wait.sh                       # 回完守候下一批（180 秒空闲 / 600 秒总预算）
         ├── record-state.py                    # 状态记账：handled 去重 + recent_turns
+        ├── progress-draft.py                  # 可编辑进度草稿：一条状态消息原地更新
         ├── ack-batch.sh                       # 批次确认，防 600 秒重投重复处理
         └── watchdog.sh                        # 轮询心跳看门狗（30 分钟判过期）
 ```
