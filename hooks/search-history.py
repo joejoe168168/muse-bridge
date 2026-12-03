@@ -25,7 +25,7 @@ DEFAULT_ROOT = os.path.expanduser("~/workspace/telegram-bridge")
 
 def parse_state_filename(name):
     """'123.json' -> (123, None); '123-t45.json' -> (123, 45)."""
-    m = re.match(r"^(\d+)(?:-t(\d+))?\.json$", name)
+    m = re.match(r"^(-?\d+)(?:-t(\d+))?\.json$", name)
     if not m:
         return None, None
     return int(m.group(1)), (int(m.group(2)) if m.group(2) else None)
@@ -38,7 +38,7 @@ def turn_texts(turn):
         return
     if not isinstance(turn, dict):
         return
-    when = turn.get("ts") or turn.get("time") or ""
+    when = turn.get("ts") or turn.get("time") or turn.get("at") or ""
     for key in ("user", "assistant", "text"):
         val = turn.get(key)
         if isinstance(val, str) and val:
@@ -86,7 +86,7 @@ def main():
         all_hits += search_file(path, args.keyword, chat, topic)
     for path in sorted(glob.glob(os.path.join(root, "archive", "*", "*.json"))):
         chat_dir = os.path.basename(os.path.dirname(path))
-        chat = int(chat_dir) if chat_dir.isdigit() else None
+        chat = int(chat_dir) if chat_dir.lstrip("-").isdigit() else None
         all_hits += search_file(path, args.keyword, chat, None)
 
     for chat, topic, session, when, text in all_hits:
