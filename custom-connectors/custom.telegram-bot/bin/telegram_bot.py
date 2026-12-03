@@ -840,6 +840,7 @@ def main():
                     {"command": "status", "description": "查看当前会话状态"},
                     {"command": "new", "description": "开启新会话"},
                     {"command": "reset", "description": "重置当前会话"},
+                    {"command": "history", "description": "按关键词检索历史对话"},
                 ]
             },
         )
