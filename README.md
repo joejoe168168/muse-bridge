@@ -50,6 +50,7 @@ Muse reads [`AGENTS.md`](AGENTS.md) and sets up the scripts, permissions, hook, 
 - **Full multi-chunk idempotency & 429 retry (v1.1.0)**: 24-hour send ledger (`--idempotency-key`) checks before splitting and tracks per-chunk keys; automatic backoff on HTTP 429 `retry_after` and transient 5xx/network errors.
 - **Ack reactions & editable progress drafts (v1.1.0)**: Automatically reacts with `👀` on receipt and ships `progress-draft.py` for single-message editable checklists (`✓` / `▸` / `▢`).
 - **Session-level `/activation` toggle & `edited_message` support (v1.1.0)**: Switch a group topic between `/activation always` and `/activation mention` without restarting, and handle edited messages cleanly.
+- **Ops toolkit & instant lease release (v1.2.0)**: Ships `doctor.sh` (preflight + live health check, exit codes `0/1/2`), `prune-media.sh` (cleanup downloaded media older than N days), `release-batch.sh` (re-queue aborted batches in ~5s), first-run backlog guard (`skip_backlog_on_first_run`), and pre-send burst-merge guidance.
 - **Pluggable post-record hook (v1.1.0)**: Optional, disabled-by-default `hooks.on_record_script` in `config.json` lets you sync turns asynchronously to Hindsight, Notion, Obsidian, or any webhook without modifying core scripts.
 
 ---
@@ -94,6 +95,9 @@ Telegram <── telegram_bot.py (HTML + code-fence split + idempotent) ──�
         ├── record-state.py                    # Per-chat/topic state bookkeeping (flock + --set-activation + optional on_record hook)
         ├── ack-batch.sh                       # Locked batch acknowledgement
         ├── progress-draft.py                  # OpenClaw-style editable progress checklist helper
+        ├── release-batch.sh                   # Explicit inflight -> queued lease release
+        ├── doctor.sh                          # One-command preflight & runtime health check
+        ├── prune-media.sh                     # Cleanup old downloaded media files
         └── watchdog.sh                        # Heartbeat watchdog (alerts only on STALE / RECOVERED)
 ```
 
