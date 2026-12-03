@@ -292,5 +292,96 @@ class TestQueueAndPollBridge(unittest.TestCase):
             self.assertEqual(json.loads(sf.read_text())["offset"], 100)
 
 
+    def test_v130_notify_metrics_media_and_session_reset(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1) notify.py proactive push + quiet hours suppression + critical bypass
+            mock_helper = Path(tmp) / "helper.py"
+            calls_log = Path(tmp) / "notify_calls.txt"
+            mock_helper.write_text(
+                f'#!/usr/bin/env python3\nimport json, sys\nopen("{calls_log}", "a").write(" ".join(sys.argv[1:]) + "\\n")\nprint(json.dumps({{"ok": True, "result": {{"message_id": 555}}}}))\n'
+            )
+            os.chmod(mock_helper, 0o755)
+            cfg = Path(tmp) / "config.json"
+            cfg.write_text(json.dumps({
+                "response_prefix": "[Muse]",
+                "notifications": {"default_chat_id": "-100888", "default_thread_id": 9, "quiet_hours": "00:00-23:59"},
+            }))
+            # Info should be suppressed during quiet hours
+            p1 = subprocess.run([
+                "python3", str(REPO / "telegram-bridge/bin/notify.py"),
+                "--level", "info", "--title", "Quiet", "--text", "skip me",
+                "--config", str(cfg), "--helper", str(mock_helper),
+            ], capture_output=True, text=True, check=True)
+            self.assertTrue(json.loads(p1.stdout).get("suppressed"))
+            self.assertFalse(calls_log.exists())
+
+            # Critical must bypass quiet hours and include default_thread_id + prefix
+            p2 = subprocess.run([
+                "python3", str(REPO / "telegram-bridge/bin/notify.py"),
+                "--level", "critical", "--title", "Disk Full", "--text", "95% used",
+                "--dedupe-key", "disk95", "--config", str(cfg), "--helper", str(mock_helper),
+            ], capture_output=True, text=True, check=True)
+            self.assertTrue(json.loads(p2.stdout)["ok"])
+            logged = calls_log.read_text()
+            self.assertIn("--message-thread-id 9", logged)
+            self.assertIn("notify:disk95", logged)
+            self.assertIn("[Muse]", logged)
+
+            # 2) metrics.py record & P50/P95 summary
+            mf = Path(tmp) / "metrics.jsonl"
+            for i, e2e in enumerate([1.2, 2.5, 4.0]):
+                subprocess.run([
+                    "python3", str(REPO / "telegram-bridge/bin/metrics.py"),
+                    "--metrics-file", str(mf), "record",
+                    "--chat-id", "1", "--message-id", str(i),
+                    "--tg-date", "1000", "--landed-at", "1000.5",
+                    "--woken-at", "1001.0", "--replied-at", str(1000 + e2e),
+                ], capture_output=True, text=True, check=True)
+            ms = subprocess.run([
+                "python3", str(REPO / "telegram-bridge/bin/metrics.py"),
+                "--metrics-file", str(mf), "summary",
+            ], capture_output=True, text=True, check=True)
+            sdata = json.loads(ms.stdout)
+            self.assertEqual(sdata["count"], 3)
+            self.assertEqual(sdata["e2e_s"]["p50"], 2.5)
+            self.assertEqual(sdata["e2e_s"]["max"], 4.0)
+
+            # 3) media-fetch.py standardized download + hint
+            dl_helper = Path(tmp) / "dl.py"
+            dl_helper.write_text('#!/usr/bin/env python3\nimport json, sys\nout = sys.argv[sys.argv.index("--out")+1]\nopen(out, "wb").write(b"abc")\nprint(json.dumps({"ok": True, "out": out, "bytes": 3}))\n')
+            os.chmod(dl_helper, 0o755)
+            mf_res = subprocess.run([
+                "python3", str(REPO / "telegram-bridge/bin/media-fetch.py"),
+                "--file-id", "fid_1", "--kind", "voice", "--message-id", "42",
+                "--media-dir", str(Path(tmp) / "media"), "--helper", str(dl_helper),
+            ], capture_output=True, text=True, check=True)
+            mdata = json.loads(mf_res.stdout)
+            self.assertTrue(mdata["ok"] and Path(mdata["local_path"]).is_file())
+            self.assertIn("Transcribe", mdata["hint"])
+
+            # 4) record-state.py --archive-reset preserves todos & carryover_summary
+            sdir = Path(tmp) / "state"
+            subprocess.run([
+                "python3", str(REPO / "telegram-bridge/bin/record-state.py"),
+                "--record", "--chat-id", "123", "--message-id", "10", "--role", "user",
+                "--text", "hello", "--state-dir", str(sdir),
+            ], check=True, capture_output=True)
+            st_file = sdir / "123.json"
+            d = json.loads(st_file.read_text())
+            d["todos"] = [{"text": "ship v1.3"}]
+            st_file.write_text(json.dumps(d))
+            ar = subprocess.run([
+                "python3", str(REPO / "telegram-bridge/bin/record-state.py"),
+                "--archive-reset", "--chat-id", "123", "--carryover", "Working on v1.3 release",
+                "--state-dir", str(sdir),
+            ], capture_output=True, text=True, check=True)
+            ares = json.loads(ar.stdout)
+            self.assertTrue(Path(ares["archived_to"]).is_file())
+            self.assertEqual(ares["kept_todos"], 1)
+            new_d = json.loads(st_file.read_text())
+            self.assertEqual(new_d["recent_turns"], [])
+            self.assertEqual(new_d["carryover_summary"], "Working on v1.3 release")
+
+
 if __name__ == "__main__":
     unittest.main()
