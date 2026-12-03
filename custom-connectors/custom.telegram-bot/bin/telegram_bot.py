@@ -334,34 +334,68 @@ def _split_keep(text, sep):
     return pieces
 
 
+def _update_fence_state(text, open_fence):
+    """Track whether a Markdown fenced code block (```lang) is currently open."""
+    fence = open_fence
+    for line in text.splitlines():
+        m = re.match(r"^\s*```([^`]*)$", line)
+        if m:
+            if fence is None:
+                fence = m.group(1).strip()
+            else:
+                fence = None
+    return fence
+
+
 def split_text(text, limit=TEXT_LIMIT):
-    """Split text into chunks of at most `limit` characters."""
+    """Split text into chunks of at most `limit` characters, keeping fenced code blocks balanced.
+
+    If a chunk ends inside an open ```lang block, appends a closing ``` and
+    reopens ```lang at the start of the next chunk so Markdown/HTML formatting
+    never breaks across chunks.
+    """
     if limit <= 0:
         raise ValueError("limit must be positive")
     if not text:
         return []
     if len(text) <= limit:
         return [text]
+
+    # Reserve headroom for closing/reopening code fence markers if needed.
+    soft_limit = max(limit - 32, limit // 2)
     units = []
     for para in _split_keep(text, "\n\n"):
-        if len(para) <= limit:
+        if len(para) <= soft_limit:
             units.append(para)
             continue
         for line in _split_keep(para, "\n"):
-            if len(line) <= limit:
+            if len(line) <= soft_limit:
                 units.append(line)
             else:
-                for i in range(0, len(line), limit):
-                    units.append(line[i : i + limit])
+                for i in range(0, len(line), soft_limit):
+                    units.append(line[i : i + soft_limit])
+
     chunks = []
     current = ""
+    open_fence = None
+
     for unit in units:
-        if len(current) + len(unit) <= limit:
-            current += unit
-        else:
-            if current:
+        close_overhead = 5 if open_fence is not None else 0
+        if current and len(current) + len(unit) + close_overhead > limit:
+            if open_fence is not None:
+                suffix = "\n```" if not current.endswith("\n") else "```"
+                chunks.append(current + suffix)
+                reopen = f"```{open_fence}\n" if open_fence else "```\n"
+                current = reopen + unit
+                open_fence = _update_fence_state(unit, open_fence)
+            else:
                 chunks.append(current)
-            current = unit
+                current = unit
+                open_fence = _update_fence_state(unit, None)
+        else:
+            current += unit
+            open_fence = _update_fence_state(unit, open_fence)
+
     if current:
         chunks.append(current)
     return chunks
@@ -400,6 +434,7 @@ def send_text(
     message_thread_id=None,
     parse_mode=None,
     use_markdown=False,
+    prefix="",
 ):
     """Send a text message, auto-splitting overlong texts with full idempotency.
 
@@ -419,6 +454,8 @@ def send_text(
                 "message_ids": ids,
             }
 
+    if prefix:
+        text = f"{prefix}{text}"
     chunks = split_text(text, TEXT_LIMIT)
     if len(chunks) <= 1:
         payload = _prepare_text_payload(
@@ -564,6 +601,11 @@ def main():
     p_updates = sub.add_parser("get-updates")
     p_updates.add_argument("--offset", type=int, default=None)
     p_updates.add_argument("--timeout", type=int, default=0)
+    p_updates.add_argument(
+        "--allowed-updates",
+        default="message,callback_query,edited_message",
+        help="comma-separated Telegram update types to poll",
+    )
 
     p_send = sub.add_parser("send-message")
     p_send.add_argument("--chat-id", required=True)
@@ -577,6 +619,11 @@ def main():
         "--markdown",
         action="store_true",
         help="convert common Markdown to Telegram HTML with plain-text fallback",
+    )
+    p_send.add_argument(
+        "--prefix",
+        default="",
+        help="optional response prefix prepended to the message text",
     )
     p_send.add_argument(
         "--idempotency-key",
@@ -655,9 +702,12 @@ def main():
     if args.command == "get-me":
         result = call("getMe")
     elif args.command == "get-updates":
+        allowed = [
+            u.strip() for u in (args.allowed_updates or "").split(",") if u.strip()
+        ] or ["message", "callback_query"]
         payload = {
             "timeout": args.timeout,
-            "allowed_updates": ["message", "callback_query"],
+            "allowed_updates": allowed,
         }
         if args.offset is not None:
             payload["offset"] = args.offset
@@ -671,6 +721,7 @@ def main():
             message_thread_id=args.message_thread_id,
             parse_mode=args.parse_mode,
             use_markdown=args.markdown,
+            prefix=args.prefix,
         )
     elif args.command == "send-chat-action":
         action_payload = {"chat_id": args.chat_id, "action": args.action}
