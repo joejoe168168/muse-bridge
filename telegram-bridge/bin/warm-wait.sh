@@ -85,6 +85,7 @@ while true; do
   now_s="$(date +%s)"
   write_marker "$now_s"
   if claimed="$(claim_queued "$now_s")"; then
+    remove_marker_if_mine
     printf '%s\n' "$claimed"
     exit 0
   fi
@@ -96,5 +97,5 @@ while true; do
     remove_marker_if_mine
     exit 2
   fi
-  sleep 5
+  sleep 1
 done
