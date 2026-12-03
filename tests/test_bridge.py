@@ -1,0 +1,225 @@
+import importlib.util
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import types
+import unittest
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parent.parent
+
+
+def load_telegram_bot():
+    mock_dc = types.ModuleType("dynamic_credentials")
+    mock_dc.dynamic_credential_entry = lambda name: {"surrogate": "hsurr:TEST"}
+    mock_dc.read_json_response = lambda resp: json.loads(resp.read().decode("utf-8"))
+    sys.modules["dynamic_credentials"] = mock_dc
+    spec = importlib.util.spec_from_file_location(
+        "telegram_bot",
+        str(REPO / "custom-connectors/custom.telegram-bot/bin/telegram_bot.py"),
+    )
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+class TestSyntaxAndTemplates(unittest.TestCase):
+    def test_bash_syntax(self):
+        scripts = [
+            REPO / "hooks/telegram-bridge.template.sh",
+            REPO / "telegram-bridge/bin/warm-wait.sh",
+            REPO / "telegram-bridge/bin/ack-batch.sh",
+            REPO / "telegram-bridge/bin/watchdog.sh",
+        ]
+        for s in scripts:
+            p = subprocess.run(["bash", "-n", str(s)], capture_output=True, text=True)
+            self.assertEqual(p.returncode, 0, f"{s}: {p.stderr}")
+
+    def test_json_templates(self):
+        for j in [
+            REPO / "hooks/telegram-bridge.template.json",
+            REPO / "telegram-bridge/config.template.json",
+        ]:
+            data = json.loads(j.read_text(encoding="utf-8"))
+            self.assertIsInstance(data, dict)
+
+
+class TestTelegramBotHelper(unittest.TestCase):
+    def setUp(self):
+        self.tb = load_telegram_bot()
+
+    def test_markdown_to_html(self):
+        md = "# Heading\n**bold** `code` [link](https://example.com) <tag>\n```py\n1 < 2\n```"
+        out = self.tb.markdown_to_telegram_html(md)
+        self.assertIn("<b>Heading</b>", out)
+        self.assertIn("<b>bold</b>", out)
+        self.assertIn("<code>code</code>", out)
+        self.assertIn('<a href="https://example.com">link</a>', out)
+        self.assertIn("&lt;tag&gt;", out)
+        self.assertIn('<pre><code class="language-py">1 &lt; 2\n</code></pre>', out)
+
+    def test_code_fence_aware_split(self):
+        code = "\n".join(f"v_{i} = {i}" for i in range(400))
+        doc = f"Intro\n\n```python\n{code}\n```\n\nOutro"
+        chunks = self.tb.split_text(doc, limit=1000)
+        self.assertGreaterEqual(len(chunks), 3)
+        for ch in chunks:
+            self.assertLessEqual(len(ch), 1000)
+            fences = sum(1 for ln in ch.splitlines() if ln.strip().startswith("```"))
+            self.assertEqual(fences % 2, 0, f"Unbalanced fences in chunk:\n{ch}")
+
+    def test_multichunk_idempotency_and_fallback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.tb.LEDGER_PATH = os.path.join(tmp, "ledger.json")
+            calls = []
+            fail_once = {"flag": True}
+
+            def fake_call(method, payload=None, retries=None):
+                calls.append((method, dict(payload or {})))
+                if payload and payload.get("parse_mode") == "HTML" and "BAD_ENT" in payload.get("text", ""):
+                    return {"ok": False, "error_code": 400, "description": "Bad Request: can't parse entities"}
+                if len(calls) == 2 and fail_once["flag"]:
+                    fail_once["flag"] = False
+                    return {"ok": False, "error_code": 500, "description": "boom"}
+                return {"ok": True, "result": {"message_id": 100 + len(calls)}}
+
+            self.tb.call = fake_call
+            long_text = ("A" * 2500) + "\n\n" + ("B" * 2500)
+            with self.assertRaises(RuntimeError):
+                self.tb.send_text("-100999", long_text, idempotency_key="k1", message_thread_id=42, use_markdown=True)
+            self.assertEqual(calls[0][1]["message_thread_id"], 42)
+            self.assertNotIn("_plain_text", calls[0][1])
+
+            res = self.tb.send_text("-100999", long_text, idempotency_key="k1", message_thread_id=42, use_markdown=True)
+            self.assertTrue(res["ok"])
+            self.assertEqual(len(calls), 3)
+
+            res2 = self.tb.send_text("-100999", long_text, idempotency_key="k1", message_thread_id=42, use_markdown=True)
+            self.assertTrue(res2["duplicate"])
+            self.assertEqual(len(calls), 3)
+
+            fb = self.tb.send_text("-100999", "BAD_ENT", use_markdown=True, prefix="[Muse] ")
+            self.assertTrue(fb["ok"] and fb.get("parse_fallback"))
+            self.assertEqual(calls[-1][1]["text"], "[Muse] BAD_ENT")
+
+
+class TestQueueAndPollBridge(unittest.TestCase):
+    def test_record_state_concurrency_and_history_search(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = os.path.join(tmp, "state")
+            procs = [
+                subprocess.Popen([
+                    "python3", str(REPO / "telegram-bridge/bin/record-state.py"),
+                    "--record", "--chat-id", "-100123456", "--thread-id", "77",
+                    "--message-id", str(1000 + i), "--role", "user",
+                    "--text", f"hello repo {i}", "--state-dir", state_dir,
+                ], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                for i in range(8)
+            ]
+            for p in procs:
+                _, err = p.communicate(timeout=10)
+                self.assertEqual(p.returncode, 0, err.decode())
+
+            data = json.loads((Path(state_dir) / "-100123456-t77.json").read_text())
+            self.assertEqual(len(data["recent_turns"]), 8)
+            self.assertEqual(data["message_thread_id"], 77)
+
+            sh = subprocess.run(
+                ["python3", str(REPO / "hooks/search-history.py"), "repo 4", "--root", tmp],
+                capture_output=True, text=True, check=True,
+            )
+            self.assertIn("[chat -100123456 topic 77]", sh.stdout)
+
+    def test_warm_wait_clears_marker_on_claim(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            qdir = Path(tmp) / "queue"
+            qdir.mkdir()
+            (qdir / "pending.json").write_text(json.dumps([
+                {"batch_id": "b1", "status": "queued", "messages": [{"message_id": 1, "text": "hi"}], "callbacks": []}
+            ]))
+            p = subprocess.run([
+                "bash", str(REPO / "telegram-bridge/bin/warm-wait.sh"),
+                "--worker-id", "w1", "--idle-secs", "5", "--total-secs", "10", "--queue-dir", str(qdir),
+            ], capture_output=True, text=True, check=True)
+            self.assertEqual(json.loads(p.stdout)[0]["batch_id"], "b1")
+            self.assertFalse((qdir / "warm.json").exists())
+
+    def test_prefilter_ambient_handoff_and_overlap_lock(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "home"
+            (home / "workspace/telegram-bridge/state").mkdir(parents=True)
+            (home / "workspace/custom-connectors/custom.telegram-bot/bin").mkdir(parents=True)
+            (home / "workspace/telegram-bridge/config.json").write_text(json.dumps({
+                "bot_username": "muse_b_bot",
+                "features": {"ack_reactions": True, "activation_toggle": True},
+                "group_prefilter": {"require_mention_default": True, "ambient_buffer_enabled": True},
+            }))
+
+            mock_helper = home / "workspace/custom-connectors/custom.telegram-bot/bin/telegram_bot.py"
+            mock_helper.write_text('#!/usr/bin/env python3\nimport os, sys\nif "get-updates" in sys.argv: print(open(os.environ["MOCK_UPDATES_FILE"]).read())\nelse: print(\'{"ok": true}\')\n')
+            os.chmod(mock_helper, 0o755)
+
+            runtime = Path(tmp) / "runtime.sh"
+            state_file = Path(tmp) / "hook_state.json"
+            state_file.write_text('{"offset": 1, "allowlist": [12345]}')
+            wake_out = Path(tmp) / "wake.json"
+            runtime.write_text(
+                f'hook_state_get() {{ cat "{state_file}"; }}\n'
+                f'hook_state_set() {{ printf "%s" "$1" > "{state_file}"; }}\n'
+                f'log() {{ :; }}\nsilent() {{ exit 0; }}\n'
+                f'wake() {{ printf "%s" "$2" > "{wake_out}"; exit 0; }}\n'
+            )
+
+            def poll(updates):
+                uf = Path(tmp) / "u.json"
+                uf.write_text(json.dumps({"ok": True, "result": updates}))
+                if wake_out.exists():
+                    wake_out.unlink()
+                env = dict(os.environ, HOME=str(home), HATCH_HOOK_RUNTIME=str(runtime), MOCK_UPDATES_FILE=str(uf))
+                p = subprocess.run(["bash", str(REPO / "hooks/telegram-bridge.template.sh")], env=env, capture_output=True, text=True)
+                self.assertEqual(p.returncode, 0, p.stderr)
+
+            # 1) Unmentioned group msg -> 0 wake, written to ambient
+            poll([{
+                "update_id": 10,
+                "message": {
+                    "message_id": 101, "chat": {"id": -100999}, "message_thread_id": 12,
+                    "from": {"id": 12345, "username": "owner", "first_name": "Owner", "is_bot": False},
+                    "text": "@muse_a_bot analyze repo",
+                },
+            }])
+            self.assertFalse(wake_out.exists())
+            self.assertTrue((home / "workspace/telegram-bridge/ambient/-100999-t12.jsonl").is_file())
+
+            # 2) Reply to Muse A + @muse_b_bot -> wakes with reply_to_text + ambient_context
+            poll([{
+                "update_id": 11,
+                "message": {
+                    "message_id": 103, "chat": {"id": -100999}, "message_thread_id": 12,
+                    "from": {"id": 12345, "username": "owner", "first_name": "Owner", "is_bot": False},
+                    "text": "@muse_b_bot continue",
+                    "reply_to_message": {
+                        "message_id": 102,
+                        "from": {"id": 99999, "username": "muse_a_bot", "first_name": "Muse A", "is_bot": True},
+                        "text": "Muse A summary",
+                    },
+                },
+            }])
+            self.assertTrue(wake_out.is_file())
+            wp = json.loads(wake_out.read_text())
+            self.assertEqual(wp["batches"][0]["messages"][0]["reply_to_text"], "Muse A summary")
+            self.assertEqual(len(wp["batches"][0]["ambient_context"]), 1)
+
+    def test_progress_draft_render(self):
+        spec = importlib.util.spec_from_file_location("pd", str(REPO / "telegram-bridge/bin/progress-draft.py"))
+        pd = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(pd)
+        s = pd.render_draft("Build", ["Step 1", "Step 2"], done_count=1, finished=False)
+        self.assertIn("✓ Step 1", s)
+        self.assertIn("▸ Step 2", s)
+
+
+if __name__ == "__main__":
+    unittest.main()
