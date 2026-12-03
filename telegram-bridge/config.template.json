@@ -1,15 +1,20 @@
 {
   "bot_username": "",
   "agent_name": "",
+  "response_prefix": "",
   "auto_reset": {
     "daily_at": "04:00",
     "idle_hours": 0
   },
   "features": {
+    "ack_reactions": true,
     "activation_toggle": false,
     "auto_reset": false,
     "mention_patterns": false,
     "per_group_policy": false
+  },
+  "polling": {
+    "allowed_updates": ["message", "callback_query", "edited_message"]
   },
   "group_prefilter": {
     "require_mention_default": true,
