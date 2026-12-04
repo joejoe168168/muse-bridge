@@ -19,6 +19,7 @@ Muse 会自动读取 [`AGENTS.md`](AGENTS.md) 完成脚本安装、权限配置�
 
 ## v2.0.0 核心升级亮点
 
+- **路由、审批存储与卡死看门狗（v2.0.0）**：新增 `router.py` 把每条 Telegram 消息路由到正确的 Muse 会话，`approval-store.py` 持久化聊天内审批请求，`queue_store.py` 支撑落盘消息队列，`stuck_watchdog.py` 检测并恢复卡住的批次，`typing_keeper.py` 在 LLM agent 长任务期间保持 typing 状态。让这个 Telegram bot bridge for Muse 成为常驻的 AI assistant / LLM agent 聊天机器人，带 automation 钩子。
 - **统一可靠状态机（`queue_store.py`）**：`RECEIVED → PENDING → PROCESSING → DONE`，失败自动指数退避 `RETRY`，超限转入 `dead_letter.jsonl` 留存排查；全链路 `flock` + `os.fsync()` + 唯一 `event_id` + `.watch.lock` 单消费者防 409 冲突。
 - **发送防重复与 `UNKNOWN` 态（`telegram_bot.py`）**：24 小时多段幂等账本区分 `SENT / FAILED / UNKNOWN`（超时记为 `UNKNOWN` 拒绝盲目重发）；支持 HTTP 429 自动退避、Markdown→HTML 与代码块感知防劈断、`send-video-file`、`send-quote`（`<blockquote>`）和 `is-group-admin`。
 - **零 Token 三路路由（`router.py`）**：显式 `DROP / AMBIENT / WAKE` 路由，默认开启 Fail-Closed 用户与群白名单（未授权记入 `unknown_senders.json`），按 `bot_id + chat_id + thread_id` 隔离 Ambient Buffer（默认 30 条 / 24h 时间窗），100 条无关群消息 0 唤醒。

@@ -40,6 +40,7 @@ Muse reads [`AGENTS.md`](AGENTS.md) and sets up the scripts, `0700`/`0600` permi
 
 ## What's Inside v2.0.0
 
+- **Router, approval store & stuck watchdog (v2.0.0)**: `router.py` routes each Telegram message to the right Muse session/chat, `approval-store.py` persists in-chat approval requests, `queue_store.py` backs the durable message queue, `stuck_watchdog.py` detects and recovers stuck batches, and `typing_keeper.py` keeps the typing indicator alive during long LLM agent runs. Together they make this Telegram bot bridge for Muse reliable as an always-on AI assistant / LLM agent chatbot with automation hooks.
 - **Unified Durable Queue State Machine (`queue_store.py`)**: `RECEIVED → PENDING → PROCESSING → DONE`, exponential-backoff `RETRY`, automatic `DEAD_LETTER` (`dead_letter.jsonl`), deterministic `event_id`, `flock` + `os.fsync()`, and single-poller `.watch.lock` (eliminating Telegram 409 conflicts).
 - **Send Safety (`telegram_bot.py`)**: 24h multi-chunk idempotency ledger with `SENT / FAILED / UNKNOWN` states (timeouts record `UNKNOWN` to prevent blind double-sending), HTTP 429 `retry_after` backoff, Markdown → Telegram HTML with code-fence-aware splitting & plain-text fallback, `send-video-file`, `send-quote` (`<blockquote>`), and `is-group-admin`.
 - **Zero-Token 3-Way Router (`router.py`)**: Explicit `DROP / AMBIENT / WAKE` routing with Fail-Closed user & group allowlists, `unknown_senders.json` audit log, and `bot_id + chat_id + thread_id` isolated Ambient Buffer (default 30 messages / 24h window).
