@@ -8,6 +8,7 @@
   },
   "features": {
     "ack_reactions": true,
+    "transcript_md": false,
     "activation_toggle": false,
     "auto_reset": false,
     "mention_patterns": false,
@@ -16,10 +17,26 @@
   "polling": {
     "allowed_updates": ["message", "callback_query", "edited_message"]
   },
+  "security": {
+    "fail_closed_allowlist": true,
+    "fail_closed_groups": true,
+    "allowed_group_ids": []
+  },
   "group_prefilter": {
     "require_mention_default": true,
     "ambient_buffer_enabled": true,
-    "ambient_buffer_max_entries": 15
+    "ambient_buffer_max_entries": 30,
+    "ambient_buffer_window_secs": 86400
+  },
+  "media": {
+    "max_download_bytes": 20971520,
+    "extra_allowed_exts": []
+  },
+  "companions": {
+    "typing_keeper_enabled": true,
+    "typing_max_secs": 300,
+    "stuck_watchdog_enabled": true,
+    "stuck_threshold_secs": 240
   },
   "notifications": {
     "default_chat_id": "",

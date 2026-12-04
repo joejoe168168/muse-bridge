@@ -49,13 +49,18 @@ def transcript_path(state_dir, chat_id, thread_id=None):
     return os.path.join(tdir, f"{chat_id}.md")
 
 
+TRANSCRIPT_MAX_BYTES = 512 * 1024
+
+
 def _append_transcript(tpath, entry, config_path):
     try:
+        enabled = False
         if os.path.isfile(config_path):
             with open(config_path, encoding="utf-8") as fh:
                 cfg = json.load(fh)
-            if (cfg.get("features") or {}).get("transcript_md") is False:
-                return
+            enabled = (cfg.get("features") or {}).get("transcript_md") is True
+        if not enabled:
+            return
         tdir = os.path.dirname(tpath)
         os.makedirs(tdir, exist_ok=True)
         try:
@@ -66,6 +71,10 @@ def _append_transcript(tpath, entry, config_path):
         if who == "user" and entry.get("from_first_name"):
             who = f"user ({entry['from_first_name']})"
         block = f"### {entry.get('at', '')} · {who}\n{entry.get('text', '')}\n\n"
+        if os.path.isfile(tpath) and os.path.getsize(tpath) >= TRANSCRIPT_MAX_BYTES:
+            stamp = datetime.now(CST).strftime("%Y%m%d-%H%M%S")
+            base, ext = os.path.splitext(tpath)
+            os.replace(tpath, f"{base}.{stamp}{ext}")
         with open(tpath, "a", encoding="utf-8") as fh:
             fh.write(block)
             fh.flush()

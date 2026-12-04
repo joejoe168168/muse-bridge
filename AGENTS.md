@@ -45,7 +45,7 @@ Confirm `ok: true` and capture the bot's `username`.
 1. Copy helper scripts and set executable permissions:
 ```bash
 cp hooks/telegram-bridge.template.sh ~/hooks/scripts/telegram-bridge.sh
-cp telegram-bridge/bin/{warm-wait.sh,ack-batch.sh,release-batch.sh,record-state.py,progress-draft.py,doctor.sh,prune-media.sh,notify.py,metrics.py,media-fetch.py,watchdog.sh} ~/workspace/telegram-bridge/bin/
+cp telegram-bridge/bin/{queue_store.py,router.py,typing_keeper.py,stuck_watchdog.py,approval-store.py,warm-wait.sh,ack-batch.sh,release-batch.sh,record-state.py,progress-draft.py,doctor.sh,prune-media.sh,notify.py,metrics.py,media-fetch.py,watchdog.sh} ~/workspace/telegram-bridge/bin/
 chmod +x ~/hooks/scripts/telegram-bridge.sh ~/workspace/telegram-bridge/bin/*
 ```
 2. Create `~/workspace/telegram-bridge/config.json` from `telegram-bridge/config.template.json` (`chmod 600`):
@@ -66,7 +66,7 @@ python3 ~/workspace/custom-connectors/custom.telegram-bot/bin/telegram_bot.py se
 4. Send a test message to confirm end-to-end delivery:
 ```bash
 python3 ~/workspace/custom-connectors/custom.telegram-bot/bin/telegram_bot.py send-message \
-  --chat-id <OWNER_CHAT_ID> --markdown --text "✅ **Telegram Muse Bridge v1.1.0** is ready!"
+  --chat-id <OWNER_CHAT_ID> --markdown --text "✅ **Telegram Muse Bridge Plus v2.0.0** is ready!"
 ```
 
 5. Run the built-in health check to verify everything is green:

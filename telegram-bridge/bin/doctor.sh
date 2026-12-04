@@ -75,6 +75,16 @@ else
   warn "no heartbeat.json yet (bridge has not polled)"
 fi
 
+# 3a. Fail-Closed unknown_senders check (prevents silent "playing dead")
+UNK_FILE="$BASE_DIR/queue/unknown_senders.json"
+if [[ -s "$UNK_FILE" ]]; then
+  u_cnt="$(jq 'length' "$UNK_FILE" 2>/dev/null || echo 0)"
+  if [[ "$u_cnt" =~ ^[0-9]+$ ]] && (( u_cnt > 0 )); then
+    u_keys="$(jq -r 'keys | join(", ")' "$UNK_FILE" 2>/dev/null || true)"
+    warn "$u_cnt sender(s)/group(s) dropped by Fail-Closed router ($u_keys) — inspect queue/unknown_senders.json"
+  fi
+fi
+
 # 3b. Latency summary (if metrics.jsonl exists)
 METRICS_FILE="$BASE_DIR/queue/metrics.jsonl"
 METRICS_BIN="$BASE_DIR/bin/metrics.py"

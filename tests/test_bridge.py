@@ -194,7 +194,7 @@ class TestQueueAndPollBridge(unittest.TestCase):
                 },
             }])
             self.assertFalse(wake_out.exists())
-            self.assertTrue((home / "workspace/telegram-bridge/ambient/-100999-t12.jsonl").is_file())
+            self.assertTrue((home / "workspace/telegram-bridge/ambient/muse_b_bot/-100999-t12.jsonl").is_file())
 
             # 2) Reply to Muse A + @muse_b_bot -> wakes with reply_to_text + ambient_context
             poll([{
@@ -236,7 +236,7 @@ class TestQueueAndPollBridge(unittest.TestCase):
             env = dict(os.environ, TELEGRAM_BRIDGE_QUEUE_DIR=str(qdir))
             subprocess.run(["bash", str(REPO / "telegram-bridge/bin/release-batch.sh"), "b_rel"], env=env, check=True)
             after = json.loads(pending.read_text())
-            self.assertEqual(after[0]["status"], "PENDING")
+            self.assertIn(after[0]["status"], ("PENDING", "queued"))
             self.assertIsNone(after[0]["woken_at"])
 
             # 2) doctor.sh --offline exits 0 when config + fresh heartbeat exist

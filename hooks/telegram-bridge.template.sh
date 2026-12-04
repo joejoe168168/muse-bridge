@@ -17,6 +17,17 @@ set -euo pipefail
 source "$HATCH_HOOK_RUNTIME"
 
 HELPER="$HOME/workspace/custom-connectors/custom.telegram-bot/bin/telegram_bot.py"
+QUEUE_STORE="${TELEGRAM_BRIDGE_QUEUE_STORE:-$HOME/workspace/telegram-bridge/bin/queue_store.py}"
+if [[ ! -f "$QUEUE_STORE" ]]; then
+  _SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  [[ -f "$_SELF_DIR/../telegram-bridge/bin/queue_store.py" ]] && QUEUE_STORE="$_SELF_DIR/../telegram-bridge/bin/queue_store.py"
+fi
+ROUTER_BIN="${TELEGRAM_BRIDGE_ROUTER:-$HOME/workspace/telegram-bridge/bin/router.py}"
+if [[ ! -f "$ROUTER_BIN" ]]; then
+  _SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  [[ -f "$_SELF_DIR/../telegram-bridge/bin/router.py" ]] && ROUTER_BIN="$_SELF_DIR/../telegram-bridge/bin/router.py"
+fi
+DRY="${HATCH_HOOK_DRY_RUN:-0}"
 CONFIG_FILE="$HOME/workspace/telegram-bridge/config.json"
 # 模板说明：把 YOUR_BOT_USERNAME 换成你自己 Bot 的用户名（不带 @），或在 config.json 中设置 bot_username。
 BOT_USERNAME="YOUR_BOT_USERNAME"
@@ -27,6 +38,10 @@ ACK_REACTIONS="true"
 ACTIVATION_TOGGLE="false"
 ALLOWED_UPDATES="message,callback_query,edited_message"
 SKIP_BACKLOG_FIRST_RUN="true"
+TYPING_KEEPER_ENABLED="true"
+TYPING_MAX_SECS=300
+STUCK_WATCHDOG_ENABLED="true"
+STUCK_THRESHOLD_SECS=240
 
 if [[ -s "$CONFIG_FILE" ]]; then
   cfg_bot="$(jq -r '.bot_username // empty' "$CONFIG_FILE" 2>/dev/null || true)"
@@ -58,6 +73,13 @@ SEEN="$QUEUE_DIR/seen.json"
 HEARTBEAT="$QUEUE_DIR/heartbeat.json"
 LOCK_FILE="$QUEUE_DIR/.queue.lock"
 WATCH_LOCK="$QUEUE_DIR/.watch.lock"
+STOP_FILE="$QUEUE_DIR/bridge.stop"
+FAIL_STATE="$QUEUE_DIR/poll-failures.json"
+
+# Maintenance stop switch (twiceyuan pattern): exit cleanly when present.
+if [[ -f "$STOP_FILE" ]]; then
+  silent "bridge paused by bridge.stop"
+fi
 
 # Prevent overlapping getUpdates pollers (eliminates Telegram 409 Conflict).
 exec 8>"$WATCH_LOCK"
@@ -148,7 +170,17 @@ group_requires_mention() {
 }
 
 touch_heartbeat() {
-  printf '{"ts": %s}' "$(date +%s)" > "$HEARTBEAT.tmp.$$" && mv "$HEARTBEAT.tmp.$$" "$HEARTBEAT"
+  [[ "$DRY" == "1" ]] && return 0
+  local ok_flag="${1:-1}"
+  local now_hb prev_ok
+  now_hb="$(date +%s)"
+  prev_ok=0
+  if [[ -s "$HEARTBEAT" ]]; then
+    prev_ok="$(jq -r '.last_ok_at // .ts // 0' "$HEARTBEAT" 2>/dev/null || echo 0)"
+  fi
+  local last_ok="$prev_ok"
+  if [[ "$ok_flag" == "1" ]]; then last_ok="$now_hb"; fi
+  printf '{"ts": %s, "beat_at": %s, "last_ok_at": %s}' "$now_hb" "$now_hb" "$last_ok" > "$HEARTBEAT.tmp.$$" && mv "$HEARTBEAT.tmp.$$" "$HEARTBEAT"
   chmod 600 "$HEARTBEAT" 2>/dev/null || true
 }
 
@@ -161,8 +193,31 @@ if [[ -n "$offset" ]]; then
 fi
 
 if ! raw="$(python3 "$HELPER" "${args[@]}" 2>/dev/null)"; then
+  touch_heartbeat 0
   log "fetch_failed" '{}'
+  if [[ "$DRY" != "1" ]]; then
+    f_now="$(date +%s)"
+    f_cnt=1
+    f_last_alert=0
+    if [[ -s "$FAIL_STATE" ]]; then
+      f_cnt=$(( $(jq -r '.consecutive // 0' "$FAIL_STATE" 2>/dev/null || echo 0) + 1 ))
+      f_last_alert="$(jq -r '.last_alert_at // 0' "$FAIL_STATE" 2>/dev/null || echo 0)"
+    fi
+    if (( f_cnt >= 3 && f_now - f_last_alert >= 3600 )); then
+      printf '{"consecutive": 0, "last_alert_at": %s}' "$f_now" > "$FAIL_STATE.tmp.$$" && mv "$FAIL_STATE.tmp.$$" "$FAIL_STATE"
+      chmod 600 "$FAIL_STATE" 2>/dev/null || true
+      wake "telegram-poll-error" "$(jq -cn --argjson n "$f_cnt" '{consecutive_failures: $n}')"
+    else
+      printf '{"consecutive": %s, "last_alert_at": %s}' "$f_cnt" "$f_last_alert" > "$FAIL_STATE.tmp.$$" && mv "$FAIL_STATE.tmp.$$" "$FAIL_STATE"
+      chmod 600 "$FAIL_STATE" 2>/dev/null || true
+    fi
+  fi
   silent "telegram fetch failed"
+fi
+if [[ "$DRY" != "1" && -s "$FAIL_STATE" ]]; then
+  f_last_alert="$(jq -r '.last_alert_at // 0' "$FAIL_STATE" 2>/dev/null || echo 0)"
+  printf '{"consecutive": 0, "last_alert_at": %s}' "$f_last_alert" > "$FAIL_STATE.tmp.$$" && mv "$FAIL_STATE.tmp.$$" "$FAIL_STATE"
+  chmod 600 "$FAIL_STATE" 2>/dev/null || true
 fi
 
 # Refresh timestamp AFTER the up-to-25s long-poll completes.
@@ -184,6 +239,7 @@ if [[ -z "$offset" && "$SKIP_BACKLOG_FIRST_RUN" == "true" ]]; then
 fi
 messages="$(printf '%s' "$raw" | jq -c '[.result[] | select(.message != null or .edited_message != null) | (.message // .edited_message) as $msg | (.edited_message != null) as $is_ed | {
   update_id: .update_id,
+  event_id: (if $is_ed then "tg:'"$BOT_USERNAME"':" + ($msg.chat.id|tostring) + ":" + ($msg.message_id|tostring) + ":edit:" + (($msg.edit_date // .update_id)|tostring) else "tg:'"$BOT_USERNAME"':" + ($msg.chat.id|tostring) + ":" + ($msg.message_id|tostring) end),
   tg_date: ($msg.date // null),
   is_edited: $is_ed,
   edit_date: ($msg.edit_date // null),
@@ -231,6 +287,7 @@ messages="$(printf '%s' "$raw" | jq -c '[.result[] | select(.message != null or 
 
 callbacks="$(printf '%s' "$raw" | jq -c '[.result[] | select(.callback_query != null) | {
   update_id: .update_id,
+  event_id: ("tg:'"$BOT_USERNAME"':cb:" + .callback_query.id),
   callback_id: .callback_query.id,
   from_id: .callback_query.from.id,
   from_username: (.callback_query.from.username // ""),
@@ -255,60 +312,18 @@ new_callbacks="$(printf '%s' "$callbacks" | jq -c --argjson seen "$seen_keys" \
 new_msg_keys="$(printf '%s' "$new_messages" | jq -c '[.[] | (if .is_edited then "e:" + (.chat_id|tostring) + ":" + (.message_id|tostring) + ":" + ((.edit_date // .update_id)|tostring) else "m:" + (.chat_id|tostring) + ":" + (.message_id|tostring) end)]')"
 new_cb_keys="$(printf '%s' "$new_callbacks" | jq -c '[.[] | "cb:" + .callback_id]')"
 all_new_keys="$(jq -cn --argjson a "$new_msg_keys" --argjson b "$new_cb_keys" '$a + $b')"
-if [[ "$(printf '%s' "$all_new_keys" | jq -r 'length')" != "0" ]]; then
+if [[ "$DRY" != "1" && "$(printf '%s' "$all_new_keys" | jq -r 'length')" != "0" ]]; then
   jq_write_locked "$SEEN" --argjson keys "$all_new_keys" --argjson now "$now_s" \
     '. + [$keys[] | {key: ., ts: $now}] | sort_by(.ts) | .[-500:]'
 fi
 
-# --- zero-token group pre-filter + ambient ring buffer ---
-# For group chats (chat_id < 0) where require_mention is enabled, messages that
-# neither mention nor reply to this bot are appended to ambient/<chat>[-t<tid>].jsonl
-# and NOT queued/woken (0 LLM tokens).
-filtered_messages="[]"
-if [[ "$(printf '%s' "$new_messages" | jq -r 'length')" != "0" ]]; then
-  while IFS= read -r msg_line; do
-    [[ -n "$msg_line" ]] || continue
-    cid="$(printf '%s' "$msg_line" | jq -r '.chat_id')"
-    tid="$(printf '%s' "$msg_line" | jq -r '.message_thread_id // ""')"
-    is_group=0
-    if [[ "$cid" == -* ]]; then is_group=1; fi
-
-    keep=1
-    if (( is_group == 1 )); then
-      req_m="$(group_requires_mention "$cid" "$tid")"
-      if [[ "$req_m" == "true" ]]; then
-        m_bot="$(printf '%s' "$msg_line" | jq -r '.mentions_bot')"
-        r_bot="$(printf '%s' "$msg_line" | jq -r '.reply_to_bot')"
-        m_kind="$(printf '%s' "$msg_line" | jq -r '.media_kind')"
-        m_text="$(printf '%s' "$msg_line" | jq -r '.text // ""')"
-        is_act_cmd=0
-        if [[ "$m_text" == "/activation"* && ( "$m_text" == *"@$BOT_USERNAME"* || "$m_text" != *"@"* ) ]]; then
-          is_act_cmd=1
-        fi
-        if [[ "$m_bot" != "true" && "$r_bot" != "true" && "$m_kind" != "service" && "$is_act_cmd" != "1" ]]; then
-          keep=0
-        fi
-      fi
-    fi
-
-    if (( keep == 1 )); then
-      filtered_messages="$(jq -cn --argjson arr "$filtered_messages" --argjson item "$msg_line" '$arr + [$item]')"
-    elif [[ "$AMBIENT_ENABLED" == "true" ]]; then
-      amb_entry="$(printf '%s' "$msg_line" | jq -c --argjson ts "$now_s" '{
-        ts: $ts,
-        message_id: .message_id,
-        from_id: .from_id,
-        from_username: .from_username,
-        from_first_name: .from_first_name,
-        text: .text,
-        reply_to_from_username: .reply_to_from_username,
-        reply_to_text: (.reply_to_text[0:300])
-      }')"
-      append_ambient_locked "$cid" "$tid" "$amb_entry"
-    fi
-  done < <(printf '%s' "$new_messages" | jq -c '.[]')
-fi
-new_messages="$filtered_messages"
+# --- 3-way zero-token router (DROP / AMBIENT / WAKE) ---
+router_allowlist="$(printf '%s' "$state" | jq -c '.allowlist // []')"
+router_dry_arg=()
+if [[ "$DRY" == "1" ]]; then router_dry_arg=(--dry-run); fi
+route_out="$(printf '%s' "$new_messages" | python3 "$ROUTER_BIN"   --bot-id "$BOT_USERNAME"   --base-dir "$HOME/workspace/telegram-bridge"   --config "$CONFIG_FILE"   --allowlist "$router_allowlist"   --now "$now_s" "${router_dry_arg[@]}")"
+new_messages="$(printf '%s' "$route_out" | jq -c '.wake // []')"
+ambient_by_bucket="$(printf '%s' "$route_out" | jq -c '.ambient_by_bucket // {}')"
 
 # Answer every NEW callback_query immediately before waking the worker.
 cb_ids="$(printf '%s' "$new_callbacks" | jq -r '.[].callback_id')"
@@ -355,23 +370,20 @@ if [[ "$(printf '%s' "$new_messages" | jq -r 'length')" != "0" || "$(printf '%s'
     )
   ')"
 
-  # Attach ambient_context for group buckets when enabled
+  # Attach isolated (bot_id + chat_id + thread_id) ambient_context from router.py
   if [[ "$AMBIENT_ENABLED" == "true" ]]; then
-    enriched_batches="[]"
-    while IFS= read -r b_line; do
-      [[ -n "$b_line" ]] || continue
-      bcid="$(printf '%s' "$b_line" | jq -r '.chat_id')"
-      btid="$(printf '%s' "$b_line" | jq -r '.message_thread_id // ""')"
-      if [[ "$bcid" == -* ]]; then
-        amb_arr="$(read_ambient_json "$bcid" "$btid")"
-        b_line="$(printf '%s' "$b_line" | jq -c --argjson amb "$amb_arr" '.ambient_context = $amb')"
-      fi
-      enriched_batches="$(jq -cn --argjson arr "$enriched_batches" --argjson item "$b_line" '$arr + [$item]')"
-    done < <(printf '%s' "$new_batches" | jq -c '.[]')
-    new_batches="$enriched_batches"
+    new_batches="$(printf '%s' "$new_batches" | jq -c --argjson amap "$ambient_by_bucket" '
+      map(
+        ((.chat_id|tostring) + ":" + (if .message_thread_id != null then (.message_thread_id|tostring) else "main" end)) as $bk |
+        .ambient_context = ($amap[$bk] // [])
+      )
+    ')"
   fi
 
-  jq_write_locked "$PENDING" --argjson bs "$new_batches" '. + $bs'
+  if [[ "$DRY" == "1" ]]; then
+    silent "dry run: would enqueue $(printf '%s' "$new_batches" | jq -r 'length') batch(es)"
+  fi
+  printf '%s' "$new_batches" | python3 "$QUEUE_STORE" --queue-dir "$QUEUE_DIR" enqueue --now "$now_s" >/dev/null
 fi
 
 # Light "typing..." in each (chat_id, message_thread_id) bucket. Best-effort only.
@@ -392,27 +404,31 @@ if [[ "$(printf '%s' "$new_messages" | jq -r 'length')" != "0" ]]; then
   fi
 fi
 
-new_offset="$(printf '%s' "$raw" | jq -r '([.result[].update_id] | max) + 1')"
-new_state="$(printf '%s' "$state" | jq -c --argjson off "$new_offset" '.offset = $off')"
-hook_state_set "$new_state"
+if [[ "$DRY" != "1" && "$(printf '%s' "$new_messages" | jq -r 'length')" != "0" ]]; then
+  _BIN_DIR="$HOME/workspace/telegram-bridge/bin"
+  while IFS=$'\t' read -r cid tid mid; do
+    [[ -n "$cid" && -n "$mid" ]] || continue
+    if [[ "$TYPING_KEEPER_ENABLED" == "true" && -f "$_BIN_DIR/typing_keeper.py" ]]; then
+      nohup python3 "$_BIN_DIR/typing_keeper.py" --chat-id "$cid" --message-id "$mid" --thread-id "${tid:-null}" --max-secs "$TYPING_MAX_SECS" >/dev/null 2>&1 </dev/null &
+    fi
+    if [[ "$STUCK_WATCHDOG_ENABLED" == "true" && -f "$_BIN_DIR/stuck_watchdog.py" ]]; then
+      nohup python3 "$_BIN_DIR/stuck_watchdog.py" --chat-id "$cid" --message-id "$mid" --thread-id "${tid:-null}" --threshold "$STUCK_THRESHOLD_SECS" >/dev/null 2>&1 </dev/null &
+    fi
+  done < <(printf '%s' "$new_messages" | jq -r '[.[] | select(.media_kind != "service")] | group_by([.chat_id, .message_thread_id])[] | max_by(.message_id) | "\(.chat_id)\t\(.message_thread_id // "")\t\(.message_id)"')
+fi
+
+if [[ "$DRY" != "1" ]]; then
+  new_offset="$(printf '%s' "$raw" | jq -r '([.result[].update_id] | max) + 1')"
+  new_state="$(printf '%s' "$state" | jq -c --argjson off "$new_offset" '.offset = $off')"
+  hook_state_set "$new_state"
+fi
 fi
 
 # --- atomically reclaim stale inflight batches (>600s) and inspect queued batches ---
-to_wake="$(
-  (
-    flock -w 10 9
-    cut="$((now_s - RECLAIM_SECS))"
-    tmp="$PENDING.tmp.$$"
-    if jq --argjson cut "$cut" \
-      '[.[] | if .status == "inflight" and .woken_at != null and .woken_at < $cut then .status = "queued" | .woken_at = null else . end]' \
-      "$PENDING" > "$tmp" 2>/dev/null; then
-      mv "$tmp" "$PENDING"; chmod 600 "$PENDING" 2>/dev/null || true
-    else
-      rm -f "$tmp"
-    fi
-    jq -c '[.[] | select(.status == "queued")]' "$PENDING"
-  ) 9>"$LOCK_FILE"
-)"
+if [[ "$DRY" == "1" ]]; then
+  silent "dry run: poll finished cleanly"
+fi
+to_wake="$(python3 "$QUEUE_STORE" --queue-dir "$QUEUE_DIR" reclaim-and-list --now "$now_s" --reclaim-secs "$RECLAIM_SECS")"
 
 if [[ "$(printf '%s' "$to_wake" | jq -r 'length')" == "0" ]]; then
   silent "no new telegram messages"
@@ -440,12 +456,11 @@ log "messages_received" "$(jq -cn --argjson n "$(printf '%s' "$wake_messages" | 
   --argjson c "$(printf '%s' "$wake_callbacks" | jq -r 'length')" '{count: $n, callbacks: $c}')"
 
 # Mark inflight BEFORE wake under lock; revert on wake failure.
-jq_write_locked "$PENDING" --argjson ids "$wake_batch_ids" --argjson now "$now_s" \
-  '[.[] | if (.batch_id as $b | ($ids | index($b)) != null) then .status = "inflight" | .woken_at = $now else . end]'
+mapfile -t wake_id_arr < <(printf '%s' "$wake_batch_ids" | jq -r '.[]')
+python3 "$QUEUE_STORE" --queue-dir "$QUEUE_DIR" mark-processing --now "$now_s" "${wake_id_arr[@]}"
 if wake "telegram messages received" "$payload"; then
   : # unreachable on success: wake() exits 0 inside _hatch_hook_emit
 else
   log "wake_failed" "$(jq -cn --argjson ids "$wake_batch_ids" '{batch_ids: $ids}')"
-  jq_write_locked "$PENDING" --argjson ids "$wake_batch_ids" \
-    '[.[] | if (.batch_id as $b | ($ids | index($b)) != null) then .status = "queued" | .woken_at = null else . end]'
+  python3 "$QUEUE_STORE" --queue-dir "$QUEUE_DIR" mark-retry --now "$now_s" --reason "wake_failed" "${wake_id_arr[@]}"
 fi

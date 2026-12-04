@@ -29,7 +29,7 @@ ALLOWED_EXTS = {
     "audio": {".mp3", ".m4a", ".wav", ".ogg", ".flac", ".aac"},
     "video": {".mp4", ".mov", ".webm", ".mkv"},
     "video_note": {".mp4", ".mov"},
-    "document": {".pdf", ".txt", ".md", ".csv", ".json", ".yaml", ".yml", ".docx", ".xlsx", ".pptx", ".png", ".jpg", ".jpeg", ".log"},
+    "document": {".pdf", ".txt", ".md", ".csv", ".json", ".yaml", ".yml", ".docx", ".xlsx", ".pptx", ".png", ".jpg", ".jpeg", ".log", ".zip", ".tar", ".gz", ".tgz", ".patch", ".diff", ".xml", ".html"},
 }
 
 HINTS = {
@@ -42,7 +42,7 @@ HINTS = {
 }
 
 
-def _safe_filename(name, kind, message_id):
+def _safe_filename(name, kind, message_id, extra_exts=None):
     ext_defaults = {
         "photo": ".jpg",
         "voice": ".ogg",
@@ -59,7 +59,8 @@ def _safe_filename(name, kind, message_id):
     if not ext:
         ext = ext_defaults[kind]
         cleaned += ext
-    if ext not in ALLOWED_EXTS[kind]:
+    allowed = set(ALLOWED_EXTS[kind]) | set(extra_exts or [])
+    if ext not in allowed:
         return None, ext
     safe_mid = re.sub(r"[^0-9A-Za-z_-]+", "", str(message_id)) or "0"
     return f"{safe_mid}_{cleaned}", ext
@@ -74,9 +75,17 @@ def main():
     ap.add_argument("--max-bytes", type=int, default=DEFAULT_MAX_BYTES)
     ap.add_argument("--media-dir", default=DEFAULT_MEDIA_DIR)
     ap.add_argument("--helper", default=DEFAULT_HELPER)
+    ap.add_argument("--config", default=os.path.expanduser("~/workspace/telegram-bridge/config.json"))
     args = ap.parse_args()
 
-    safe_name, ext = _safe_filename(args.file_name, args.kind, args.message_id)
+    extra_exts = []
+    if args.config and os.path.isfile(args.config):
+        try:
+            _c = json.load(open(args.config, encoding="utf-8"))
+            extra_exts = [str(e).lower() if str(e).startswith(".") else "." + str(e).lower() for e in ((_c.get("media") or {}).get("extra_allowed_exts") or [])]
+        except Exception:
+            pass
+    safe_name, ext = _safe_filename(args.file_name, args.kind, args.message_id, extra_exts=extra_exts)
     if safe_name is None:
         print(json.dumps({"ok": False, "error": f"disallowed_extension:{ext}", "kind": args.kind}))
         return 2
