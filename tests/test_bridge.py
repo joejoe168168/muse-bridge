@@ -236,7 +236,7 @@ class TestQueueAndPollBridge(unittest.TestCase):
             env = dict(os.environ, TELEGRAM_BRIDGE_QUEUE_DIR=str(qdir))
             subprocess.run(["bash", str(REPO / "telegram-bridge/bin/release-batch.sh"), "b_rel"], env=env, check=True)
             after = json.loads(pending.read_text())
-            self.assertEqual(after[0]["status"], "queued")
+            self.assertEqual(after[0]["status"], "PENDING")
             self.assertIsNone(after[0]["woken_at"])
 
             # 2) doctor.sh --offline exits 0 when config + fresh heartbeat exist
