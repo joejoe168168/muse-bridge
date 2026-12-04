@@ -51,8 +51,8 @@ fi
 PENDING="$BASE_DIR/queue/pending.json"
 HEARTBEAT="$BASE_DIR/queue/heartbeat.json"
 if [[ -s "$PENDING" ]]; then
-  q_cnt="$(jq '[.[] | select(.status == "queued")] | length' "$PENDING" 2>/dev/null || echo -1)"
-  i_cnt="$(jq '[.[] | select(.status == "inflight")] | length' "$PENDING" 2>/dev/null || echo -1)"
+  q_cnt="$(jq '[.[] | select(.status == "queued" or .status == "PENDING")] | length' "$PENDING" 2>/dev/null || echo -1)"
+  i_cnt="$(jq '[.[] | select(.status == "inflight" or .status == "PROCESSING")] | length' "$PENDING" 2>/dev/null || echo -1)"
   if [[ "$q_cnt" == "-1" ]]; then
     err "pending.json is unreadable or corrupt"
   else

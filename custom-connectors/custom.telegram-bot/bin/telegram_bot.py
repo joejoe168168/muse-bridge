@@ -100,7 +100,7 @@ def _ledger_lookup(chat_id, key):
     return None
 
 
-def _ledger_record(chat_id, key, message_ids):
+def _ledger_record(chat_id, key, message_ids, status="SENT", error=""):
     now = time.time()
     with _file_lock(LEDGER_PATH):
         entries = [
@@ -113,7 +113,9 @@ def _ledger_record(chat_id, key, message_ids):
             {
                 "chat_id": str(chat_id),
                 "key": key,
+                "status": status,
                 "message_ids": list(message_ids),
+                "error": error,
                 "ts": now,
             }
         )
@@ -276,21 +278,55 @@ def _call_with_parse_fallback(method, payload):
     return result
 
 
-def send_message_once(chat_id, payload, idempotency_key=None):
-    """One sendMessage call with optional idempotency."""
+def send_message_once(chat_id, payload, idempotency_key=None, force_retry=False):
+    """One sendMessage call with SENT / FAILED / UNKNOWN ledger state tracking.
+
+    If a previous send with the same key timed out (status == UNKNOWN), we refuse
+    to blindly double-send unless force_retry=True. Confirmed FAILED entries may
+    be retried safely; SENT entries return duplicate=True without calling the API.
+    """
     if idempotency_key:
         hit = _ledger_lookup(chat_id, idempotency_key)
         if hit is not None:
-            ids = hit.get("message_ids", [])
-            return {
-                "ok": True,
-                "duplicate": True,
-                "message_id": ids[0] if ids else None,
-                "message_ids": ids,
-            }
-    result = _call_with_parse_fallback("sendMessage", payload)
-    if idempotency_key and result.get("ok"):
-        _ledger_record(chat_id, idempotency_key, [result["result"]["message_id"]])
+            st = hit.get("status", "SENT")
+            if st == "SENT":
+                ids = hit.get("message_ids", [])
+                return {
+                    "ok": True,
+                    "duplicate": True,
+                    "status": "SENT",
+                    "message_id": ids[0] if ids else None,
+                    "message_ids": ids,
+                }
+            if st == "UNKNOWN" and not force_retry:
+                return {
+                    "ok": False,
+                    "ambiguous": True,
+                    "status": "UNKNOWN",
+                    "error": "previous send timed out with unknown delivery state; inspect before retrying",
+                }
+    try:
+        result = _call_with_parse_fallback("sendMessage", payload)
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        if idempotency_key:
+            _ledger_record(chat_id, idempotency_key, [], status="UNKNOWN", error=str(exc)[:200])
+        return {
+            "ok": False,
+            "ambiguous": True,
+            "status": "UNKNOWN",
+            "error": str(exc)[:200],
+        }
+    if idempotency_key:
+        if result.get("ok"):
+            _ledger_record(chat_id, idempotency_key, [result["result"]["message_id"]], status="SENT")
+        else:
+            _ledger_record(
+                chat_id,
+                idempotency_key,
+                [],
+                status="FAILED",
+                error=str(result.get("description") or result)[:200],
+            )
     return result
 
 
@@ -445,14 +481,24 @@ def send_text(
     if idempotency_key:
         hit = _ledger_lookup(chat_id, idempotency_key)
         if hit is not None:
-            ids = hit.get("message_ids", [])
-            return {
-                "ok": True,
-                "duplicate": True,
-                "chunks": len(ids),
-                "message_id": ids[0] if ids else None,
-                "message_ids": ids,
-            }
+            st = hit.get("status", "SENT")
+            if st == "SENT":
+                ids = hit.get("message_ids", [])
+                return {
+                    "ok": True,
+                    "duplicate": True,
+                    "status": "SENT",
+                    "chunks": len(ids),
+                    "message_id": ids[0] if ids else None,
+                    "message_ids": ids,
+                }
+            if st == "UNKNOWN":
+                return {
+                    "ok": False,
+                    "ambiguous": True,
+                    "status": "UNKNOWN",
+                    "error": "previous multi-chunk send timed out with unknown state",
+                }
 
     if prefix:
         text = f"{prefix}{text}"
@@ -631,6 +677,14 @@ def main():
         help="repeat sends with the same key return the stored result instead of re-sending (24h)",
     )
 
+    p_quote = sub.add_parser("send-quote")
+    p_quote.add_argument("--chat-id", required=True)
+    p_quote.add_argument("--text", required=True)
+    p_quote.add_argument("--header", default="", help="optional bold header above the blockquote")
+    p_quote.add_argument("--reply-to-message-id", type=int, default=None)
+    p_quote.add_argument("--message-thread-id", type=int, default=None)
+    p_quote.add_argument("--idempotency-key", default=None)
+
     p_action = sub.add_parser("send-chat-action")
     p_action.add_argument("--chat-id", required=True)
     p_action.add_argument("--action", default="typing")
@@ -697,6 +751,10 @@ def main():
     sub.add_parser("set-commands")
     sub.add_parser("get-commands")
 
+    p_adm = sub.add_parser("is-group-admin")
+    p_adm.add_argument("--chat-id", required=True)
+    p_adm.add_argument("--user-id", type=int, required=True)
+
     args = parser.parse_args()
 
     if args.command == "get-me":
@@ -723,6 +781,21 @@ def main():
             use_markdown=args.markdown,
             prefix=args.prefix,
         )
+    elif args.command == "send-quote":
+        quoted = f"<blockquote>{html.escape(args.text)}</blockquote>"
+        if args.header:
+            quoted = f"<b>{html.escape(args.header)}</b>\n{quoted}"
+        q_payload = {
+            "chat_id": args.chat_id,
+            "text": quoted,
+            "parse_mode": "HTML",
+            "_plain_text": f"{args.header}\n> {args.text}" if args.header else f"> {args.text}",
+        }
+        if args.reply_to_message_id is not None:
+            q_payload["reply_to_message_id"] = args.reply_to_message_id
+        if args.message_thread_id is not None:
+            q_payload["message_thread_id"] = args.message_thread_id
+        result = send_message_once(args.chat_id, q_payload, args.idempotency_key)
     elif args.command == "send-chat-action":
         action_payload = {"chat_id": args.chat_id, "action": args.action}
         if args.message_thread_id is not None:
@@ -846,6 +919,13 @@ def main():
         )
     elif args.command == "get-commands":
         result = call("getMyCommands")
+    elif args.command == "is-group-admin":
+        resp = call("getChatAdministrators", {"chat_id": args.chat_id})
+        if resp.get("ok") and isinstance(resp.get("result"), list):
+            matched = next((m for m in resp["result"] if (m.get("user") or {}).get("id") == args.user_id and m.get("status") in ("administrator", "creator")), None)
+            result = {"ok": True, "is_admin": matched is not None, "status": matched.get("status") if matched else None}
+        else:
+            result = {"ok": False, "is_admin": False, "error": resp}
     else:
         parser.error("unknown command")
 

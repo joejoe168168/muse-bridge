@@ -41,6 +41,40 @@ def state_path(state_dir, chat_id, thread_id=None):
     return os.path.join(state_dir, f"{chat_id}.json")
 
 
+def transcript_path(state_dir, chat_id, thread_id=None):
+    tdir = os.path.join(os.path.dirname(state_dir), "transcripts")
+    tid = _normalize_thread_id(thread_id)
+    if tid is not None:
+        return os.path.join(tdir, f"{chat_id}-t{tid}.md")
+    return os.path.join(tdir, f"{chat_id}.md")
+
+
+def _append_transcript(tpath, entry, config_path):
+    try:
+        if os.path.isfile(config_path):
+            with open(config_path, encoding="utf-8") as fh:
+                cfg = json.load(fh)
+            if (cfg.get("features") or {}).get("transcript_md") is False:
+                return
+        tdir = os.path.dirname(tpath)
+        os.makedirs(tdir, exist_ok=True)
+        try:
+            os.chmod(tdir, 0o700)
+        except OSError:
+            pass
+        who = entry.get("role", "unknown")
+        if who == "user" and entry.get("from_first_name"):
+            who = f"user ({entry['from_first_name']})"
+        block = f"### {entry.get('at', '')} · {who}\n{entry.get('text', '')}\n\n"
+        with open(tpath, "a", encoding="utf-8") as fh:
+            fh.write(block)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tpath, 0o600)
+    except Exception:
+        pass
+
+
 @contextmanager
 def state_lock(path):
     os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -136,6 +170,7 @@ def main():
     ap.add_argument("--set-activation", choices=["always", "mention", "default"], default=None)
     ap.add_argument("--archive-reset", action="store_true", help="archive current session, keep todos & carryover summary")
     ap.add_argument("--carryover", default="", help="short cross-session memory note kept after --archive-reset")
+    ap.add_argument("--tail-transcript", type=int, default=0, help="print last N lines of isolated session transcript.md")
     ap.add_argument("--chat-id", required=True)
     ap.add_argument("--thread-id", default=None)
     ap.add_argument("--message-id", default=None)
@@ -158,6 +193,16 @@ def main():
 
     tid = _normalize_thread_id(args.thread_id)
     path = state_path(state_dir, args.chat_id, tid)
+    tpath = transcript_path(state_dir, args.chat_id, tid)
+
+    if args.tail_transcript > 0:
+        if not os.path.isfile(tpath):
+            return 0
+        with open(tpath, encoding="utf-8") as fh:
+            lines = fh.read().splitlines()
+        print("\n".join(lines[-args.tail_transcript:]))
+        return 0
+
     if args.archive_reset:
         with state_lock(path):
             old_data = load(path) or new_state(args.chat_id, tid)
@@ -239,6 +284,7 @@ def main():
             turns.append(entry)
             data["recent_turns"] = turns[-100:]
             save(path, data)
+            _append_transcript(tpath, entry, config_path)
             turn_count = len(data["recent_turns"])
 
         _fire_on_record_hook(

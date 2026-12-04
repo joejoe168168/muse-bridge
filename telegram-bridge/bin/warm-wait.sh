@@ -52,28 +52,11 @@ remove_marker_if_mine() {
   fi
 }
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 claim_queued() {
   local now="$1"
   local claimed
-  claimed="$(
-    (
-      flock -w 10 9
-      local found
-      found="$(jq -c '[.[] | select(.status == "queued")]' "$PENDING" 2>/dev/null || printf '[]')"
-      if [[ "$(printf '%s' "$found" | jq -r 'length')" == "0" ]]; then
-        exit 1
-      fi
-      local tmp="$PENDING.tmp.$$"
-      if jq --argjson now "$now" \
-          '[.[] | if .status == "queued" then .status = "inflight" | .woken_at = $now else . end]' \
-          "$PENDING" > "$tmp" 2>/dev/null; then
-        mv "$tmp" "$PENDING"; chmod 600 "$PENDING" 2>/dev/null || true
-      else
-        rm -f "$tmp"; exit 1
-      fi
-      printf '%s\n' "$found"
-    ) 9>"$LOCK_FILE"
-  )" || return 1
+  claimed="$(python3 "$SCRIPT_DIR/queue_store.py" --queue-dir "$QUEUE_DIR" claim-pending --now "$now" --reclaim-secs 120 2>/dev/null)" || return 1
   printf '%s\n' "$claimed"
   return 0
 }
