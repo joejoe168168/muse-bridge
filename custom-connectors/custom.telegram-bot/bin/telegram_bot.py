@@ -914,6 +914,7 @@ def main():
                     {"command": "new", "description": "开启新会话"},
                     {"command": "reset", "description": "重置当前会话"},
                     {"command": "history", "description": "按关键词检索历史对话"},
+                    {"command": "conclude", "description": "沉淀本话题讨论结论"},
                 ]
             },
         )

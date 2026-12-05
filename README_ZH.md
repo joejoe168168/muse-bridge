@@ -1,4 +1,4 @@
-# Telegram Muse Bridge Plus (v2.0.0)
+# Telegram Muse Bridge Plus (v2.1.0)
 
 > [English](README.md) | **简体中文** | [架构、部署、故障恢复与回滚手册](docs/ARCHITECTURE_AND_OPS.md)
 
@@ -17,9 +17,8 @@
 
 Muse 会自动读取 [`AGENTS.md`](AGENTS.md) 完成脚本安装、权限配置与自检；你只需在 `@BotFather` 创建 Bot 并将 Token 填入 Muse 安全连接器卡片。
 
-## v2.0.0 核心升级亮点
+## v2.1.0 核心特性
 
-- **路由、审批存储与卡死看门狗（v2.0.0）**：新增 `router.py` 把每条 Telegram 消息路由到正确的 Muse 会话，`approval-store.py` 持久化聊天内审批请求，`queue_store.py` 支撑落盘消息队列，`stuck_watchdog.py` 检测并恢复卡住的批次，`typing_keeper.py` 在 LLM agent 长任务期间保持 typing 状态。让这个 Telegram bot bridge for Muse 成为常驻的 AI assistant / LLM agent 聊天机器人，带 automation 钩子。
 - **统一可靠状态机（`queue_store.py`）**：`RECEIVED → PENDING → PROCESSING → DONE`，失败自动指数退避 `RETRY`，超限转入 `dead_letter.jsonl` 留存排查；全链路 `flock` + `os.fsync()` + 唯一 `event_id` + `.watch.lock` 单消费者防 409 冲突。
 - **发送防重复与 `UNKNOWN` 态（`telegram_bot.py`）**：24 小时多段幂等账本区分 `SENT / FAILED / UNKNOWN`（超时记为 `UNKNOWN` 拒绝盲目重发）；支持 HTTP 429 自动退避、Markdown→HTML 与代码块感知防劈断、`send-video-file`、`send-quote`（`<blockquote>`）和 `is-group-admin`。
 - **零 Token 三路路由（`router.py`）**：显式 `DROP / AMBIENT / WAKE` 路由，默认开启 Fail-Closed 用户与群白名单（未授权记入 `unknown_senders.json`），按 `bot_id + chat_id + thread_id` 隔离 Ambient Buffer（默认 30 条 / 24h 时间窗），100 条无关群消息 0 唤醒。
@@ -27,7 +26,9 @@ Muse 会自动读取 [`AGENTS.md`](AGENTS.md) 完成脚本安装、权限配置�
 - **多媒体安全加固与防篡改审批库**：`media-fetch.py` 下载前校验 `file_size`、严格 MIME/扩展名白名单与路径消毒；`approval-store.py` 实现 30 分钟强过期、严格鉴权与 SHA-256 `payload_hash` 参数防篡改绑定。
 - **主动推送、延迟监控与运维闭环**：`notify.py` 主动推送（分级、静默时段、`critical` 穿透）、`metrics.py` P50/P95 延迟统计、`doctor.sh` 一键体检、`prune-media.sh`、`HATCH_HOOK_DRY_RUN=1` 只读干跑、`bridge.stop` 维护开关、`transcript.md` 隔离记录与 `hooks.on_record_script` 可选插件（内置 `hindsight_sync.py`）。
 
-完整架构、部署备份、24 项自动化测试、故障恢复与一键回滚步骤请查看 [`docs/ARCHITECTURE_AND_OPS.md`](docs/ARCHITECTURE_AND_OPS.md)。
+- **v2.1.0 增强**：新增 `/conclude` 话题结论沉淀（自动写入 `carryover_summary` 并触发可选同步插件）、`approval-store.py classify` 高低危风险分级与审计留痕（仅返回 `low`/`high` 风险标签与审批建议、本身不自动执行，高危动作由工作流强制走按钮审批）及 `backup-restore.sh` 零凭证增量备份迁移脚本。
+
+完整架构、部署备份、28 项自动化测试、故障恢复与一键回滚步骤请查看 [`docs/ARCHITECTURE_AND_OPS.md`](docs/ARCHITECTURE_AND_OPS.md)。
 
 ## License
 

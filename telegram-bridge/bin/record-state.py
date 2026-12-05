@@ -180,6 +180,7 @@ def main():
     ap.add_argument("--archive-reset", action="store_true", help="archive current session, keep todos & carryover summary")
     ap.add_argument("--carryover", default="", help="short cross-session memory note kept after --archive-reset")
     ap.add_argument("--tail-transcript", type=int, default=0, help="print last N lines of isolated session transcript.md")
+    ap.add_argument("--conclude", action="store_true", help="distill and persist a topic conclusion into summary + carryover_summary + optional on_record hook")
     ap.add_argument("--chat-id", required=True)
     ap.add_argument("--thread-id", default=None)
     ap.add_argument("--message-id", default=None)
@@ -210,6 +211,49 @@ def main():
         with open(tpath, encoding="utf-8") as fh:
             lines = fh.read().splitlines()
         print("\n".join(lines[-args.tail_transcript:]))
+        return 0
+
+    if args.conclude:
+        conclusion = (args.text or "").strip()
+        if not conclusion:
+            ap.error("--conclude requires --text")
+        now_iso = datetime.now(CST).isoformat(timespec="seconds")
+        with state_lock(path):
+            data = load(path) or new_state(args.chat_id, tid)
+            if tid is not None:
+                data["message_thread_id"] = tid
+            data["summary"] = conclusion
+            data["carryover_summary"] = conclusion
+            data["last_concluded_at"] = now_iso
+            entry = {
+                "at": now_iso,
+                "message_id": int(args.message_id) if args.message_id else 0,
+                "role": "assistant",
+                "kind": "conclusion",
+                "text": f"[结论沉淀] {conclusion} #归档",
+            }
+            turns = data.get("recent_turns", []) or []
+            turns.append(entry)
+            data["recent_turns"] = turns[-100:]
+            save(path, data)
+            _append_transcript(tpath, entry, config_path)
+        _fire_on_record_hook(
+            config_path,
+            {
+                "event": "topic_concluded",
+                "chat_id": int(args.chat_id),
+                "message_thread_id": tid,
+                "source_message_id": int(args.message_id) if args.message_id else 0,
+                "entry": entry,
+            },
+        )
+        print(json.dumps({
+            "ok": True,
+            "chat_id": int(args.chat_id),
+            "thread_id": tid,
+            "concluded_at": now_iso,
+            "summary": conclusion,
+        }, ensure_ascii=False))
         return 0
 
     if args.archive_reset:

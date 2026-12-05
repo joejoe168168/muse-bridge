@@ -26,6 +26,16 @@ DEFAULT_QUEUE_DIR = os.path.expanduser("~/workspace/telegram-bridge/queue")
 DEFAULT_TTL_SECS = 1800
 MAX_RECORDS = 500
 
+LOW_RISK_ACTIONS = {
+    "read", "read_file", "search", "summarize", "list", "status",
+    "draft", "analyze", "recall", "inspect", "conclude",
+}
+HIGH_RISK_KEYWORDS = (
+    "delete", "remove", "rm ", "drop", "publish", "post", "send_external",
+    "pay", "purchase", "checkout", "transfer", "password", "logout",
+    "revoke", "reset_account", "modify_config", "shell", "exec",
+)
+
 
 def canonical_payload_hash(payload_str):
     try:
@@ -97,6 +107,11 @@ def main():
     p_d.add_argument("--actor-id", type=int, required=True)
     p_d.add_argument("--now", type=int, default=None)
 
+    p_cl = sub.add_parser("classify")
+    p_cl.add_argument("--action", required=True)
+    p_cl.add_argument("--summary", default="")
+    p_cl.add_argument("--now", type=int, default=None)
+
     p_v = sub.add_parser("verify")
     p_v.add_argument("--approval-id", required=True)
     p_v.add_argument("--payload", required=True)
@@ -106,6 +121,27 @@ def main():
     args = ap.parse_args()
     now = args.now if args.now is not None else int(time.time())
     store_path = os.path.join(args.queue_dir, "approvals.json")
+
+    if args.cmd == "classify":
+        act = args.action.strip().lower()
+        combined = f"{act} {args.summary}".lower()
+        is_high = any(k in combined for k in HIGH_RISK_KEYWORDS) or (act not in LOW_RISK_ACTIONS)
+        risk = "high" if is_high else "low"
+        out = {
+            "action": act,
+            "risk": risk,
+            "require_approval": is_high,
+            "ts": now,
+        }
+        audit_path = os.path.join(args.queue_dir, "approval_audit.jsonl")
+        with _lock(args.queue_dir):
+            with open(audit_path, "a", encoding="utf-8") as afh:
+                afh.write(json.dumps(out, ensure_ascii=False) + "\n")
+                afh.flush()
+                os.fsync(afh.fileno())
+            os.chmod(audit_path, 0o600)
+        print(json.dumps(out, ensure_ascii=False))
+        return 0
 
     if args.cmd == "create":
         aid = f"ap_{secrets.token_hex(6)}"

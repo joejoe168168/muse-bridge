@@ -104,7 +104,7 @@ class TestPhase3ContextAndCompanions(unittest.TestCase):
             cfg = Path(tmp) / "config.json"
             cfg.write_text(json.dumps({"features": {"transcript_md": True}}))
             for cid, tid, txt in [
-                ("111111111", None, "PRIVATE_DM_SECRET"),
+                ("100001", None, "PRIVATE_DM_SECRET"),
                 ("-100432", "232", "TOPIC_232_ONLY"),
                 ("-100432", "234", "TOPIC_234_ONLY"),
             ]:
@@ -119,7 +119,7 @@ class TestPhase3ContextAndCompanions(unittest.TestCase):
                 subprocess.run(cmd, check=True, capture_output=True)
 
             tdir = Path(tmp) / "transcripts"
-            dm_t = (tdir / "111111111.md").read_text()
+            dm_t = (tdir / "100001.md").read_text()
             t232 = (tdir / "-100432-t232.md").read_text()
             t234 = (tdir / "-100432-t234.md").read_text()
             self.assertIn("PRIVATE_DM_SECRET", dm_t)

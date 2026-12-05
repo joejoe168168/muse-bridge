@@ -20,7 +20,7 @@ class TestPhase5MediaAndApproval(unittest.TestCase):
             c = subprocess.run([
                 "python3", APPROVAL, "--queue-dir", str(qdir), "create",
                 "--user-id", "12345", "--chat-id", "-100432", "--thread-id", "234",
-                "--bot-id", "meelpis_bot", "--summary", "Delete temp file",
+                "--bot-id", "demo_bot", "--summary", "Delete temp file",
                 "--payload", payload_orig, "--ttl", "1800", "--now", "10000",
             ], capture_output=True, text=True, check=True)
             rec = json.loads(c.stdout)
@@ -61,7 +61,7 @@ class TestPhase5MediaAndApproval(unittest.TestCase):
 
             c2 = subprocess.run([
                 "python3", APPROVAL, "--queue-dir", str(qdir), "create",
-                "--user-id", "12345", "--chat-id", "12345", "--bot-id", "meelpis_bot",
+                "--user-id", "12345", "--chat-id", "12345", "--bot-id", "demo_bot",
                 "--summary", "Old action", "--payload", "{}", "--ttl", "1800", "--now", "20000",
             ], capture_output=True, text=True, check=True)
             aid2 = json.loads(c2.stdout)["approval_id"]

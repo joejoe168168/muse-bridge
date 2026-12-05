@@ -1,4 +1,4 @@
-# Telegram Muse Bridge Plus (v2.0.0)
+# Telegram Muse Bridge Plus (v2.1.0)
 
 > **English** | [简体中文](README_ZH.md) | [Architecture & Ops Runbook](docs/ARCHITECTURE_AND_OPS.md)
 
@@ -27,7 +27,7 @@ Muse reads [`AGENTS.md`](AGENTS.md) and sets up the scripts, `0700`/`0600` permi
 
 ## Why Telegram Muse Bridge Plus vs. MCP / Webhook Approaches?
 
-| Capability | **telegram-muse-bridge v2.0.0 (This Repo)** | Remote MCP Connectors | Traditional Webhook Bots |
+| Capability | **telegram-muse-bridge v2.1.0 (This Repo)** | Remote MCP Connectors | Traditional Webhook Bots |
 | :--- | :--- | :--- | :--- |
 | **Public HTTPS server / domain** | **Not required** (long-polling inside Muse) | Required | Required |
 | **Proactive instant replies (1–2s)** | **Yes** (`getUpdates --timeout 25` + `warm-wait` 1s pickup) | No (request-response only) | Yes |
@@ -38,9 +38,8 @@ Muse reads [`AGENTS.md`](AGENTS.md) and sets up the scripts, `0700`/`0600` permi
 
 ---
 
-## What's Inside v2.0.0
+## What's Inside v2.1.0
 
-- **Router, approval store & stuck watchdog (v2.0.0)**: `router.py` routes each Telegram message to the right Muse session/chat, `approval-store.py` persists in-chat approval requests, `queue_store.py` backs the durable message queue, `stuck_watchdog.py` detects and recovers stuck batches, and `typing_keeper.py` keeps the typing indicator alive during long LLM agent runs. Together they make this Telegram bot bridge for Muse reliable as an always-on AI assistant / LLM agent chatbot with automation hooks.
 - **Unified Durable Queue State Machine (`queue_store.py`)**: `RECEIVED → PENDING → PROCESSING → DONE`, exponential-backoff `RETRY`, automatic `DEAD_LETTER` (`dead_letter.jsonl`), deterministic `event_id`, `flock` + `os.fsync()`, and single-poller `.watch.lock` (eliminating Telegram 409 conflicts).
 - **Send Safety (`telegram_bot.py`)**: 24h multi-chunk idempotency ledger with `SENT / FAILED / UNKNOWN` states (timeouts record `UNKNOWN` to prevent blind double-sending), HTTP 429 `retry_after` backoff, Markdown → Telegram HTML with code-fence-aware splitting & plain-text fallback, `send-video-file`, `send-quote` (`<blockquote>`), and `is-group-admin`.
 - **Zero-Token 3-Way Router (`router.py`)**: Explicit `DROP / AMBIENT / WAKE` routing with Fail-Closed user & group allowlists, `unknown_senders.json` audit log, and `bot_id + chat_id + thread_id` isolated Ambient Buffer (default 30 messages / 24h window).
@@ -58,7 +57,7 @@ Muse reads [`AGENTS.md`](AGENTS.md) and sets up the scripts, `0700`/`0600` permi
 ├── README_ZH.md                               # 简体中文完整文档
 ├── AGENTS.md                                  # One-sentence auto-deploy runbook for Meta Muse
 ├── docs/ARCHITECTURE_AND_OPS.md               # Architecture, deployment, recovery & rollback runbook
-├── .github/workflows/ci.yml                   # Automated CI (24 unittest cases)
+├── .github/workflows/ci.yml                   # Automated CI (28 unittest cases)
 ├── custom-connectors/custom.telegram-bot/
 │   ├── CONNECTOR.md                           # Bot API helper docs
 │   ├── connector.yaml
@@ -84,10 +83,16 @@ Muse reads [`AGENTS.md`](AGENTS.md) and sets up the scripts, `0700`/`0600` permi
 │       ├── metrics.py                         # End-to-end latency recorder & P50/P95 reporter
 │       ├── progress-draft.py                  # Editable progress checklist helper
 │       ├── doctor.sh / prune-media.sh / watchdog.sh
-└── tests/                                     # 24 automated tests covering all 5 phases
+└── tests/                                     # 28 automated tests covering all 5 phases + v2.1.0
 ```
 
 ---
+
+## v2.1.0 Additions
+
+- **`/conclude` Topic Distillation**: Summarize a multi-bot group topic into `summary` + `carryover_summary` and optionally trigger `hooks.on_record_script` (e.g., sync to Hindsight).
+- **Risk-Tiered Approvals (`approval-store.py classify`)**: Returns `low`/`high` risk labels and `require_approval` recommendations with audit logging (never executes actions itself; workflows enforce Telegram inline approval + 30m TTL + SHA-256 `payload_hash` for high-risk actions).
+- **Zero-Credential Backup & Migration (`backup-restore.sh`)**: One-command `tar.gz` backup and incremental `--merge` restore for `state/`, `archive/`, `ambient/`, and `config.json` (never exports Vault Bot Tokens).
 
 ## Verification & Rollback
 

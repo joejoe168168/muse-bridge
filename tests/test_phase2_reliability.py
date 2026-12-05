@@ -104,7 +104,7 @@ class TestPhase2Reliability(unittest.TestCase):
             (home / "workspace/custom-connectors/custom.telegram-bot/bin").mkdir(parents=True)
             # Symlink real queue_store.py
             os.symlink(QUEUE_STORE, home / "workspace/telegram-bridge/bin/queue_store.py")
-            (home / "workspace/telegram-bridge/config.json").write_text('{"bot_username":"meelpis_bot"}')
+            (home / "workspace/telegram-bridge/config.json").write_text('{"bot_username":"demo_bot"}')
 
             mh = home / "workspace/custom-connectors/custom.telegram-bot/bin/telegram_bot.py"
             mh.write_text('#!/usr/bin/env python3\nimport os, sys\nif os.environ.get("SIMULATE_FAIL") == "1": sys.exit(1)\nprint(open(os.environ["MOCK_UPDATES"]).read())\n')

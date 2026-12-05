@@ -1,4 +1,4 @@
-# Telegram Muse Bridge Plus (v2.0.0) — 架构、部署、测试、故障恢复与回滚手册
+# Telegram Muse Bridge Plus (v2.1.0) — 架构、部署、测试、故障恢复与回滚手册
 
 ## 1. 系统架构总览
 
