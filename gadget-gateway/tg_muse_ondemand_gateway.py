@@ -1,0 +1,1489 @@
+#!/usr/bin/env python3
+"""On-demand multi-account Telegram gateway for Meta Muse Gadget SDK (v3.0.5).
+
+Part of telegram-muse-bridge (Dual-Mode Architecture: In-VM Bridge + Gadget Gateway).
+
+Local patch (2026-12-06): add /sessions /use /rename so existing side chats can be
+listed and revisited instead of always creating a new one. Session state is
+persisted into state.json under "sessions".
+
+Design:
+- Only THIS lightweight gateway stays online 24/7 polling Telegram Bot API.
+- Each Muse account's `musegadget@<account>.service` stays STOPPED while idle
+  (zero persistent connection to Meta/Muse, zero idle VM keepalive).
+- Reuses telegram-muse-bridge's battle-tested components when present in the repo:
+  * Markdown -> Telegram HTML & code-fence-aware splitting (`telegram_bot.py`)
+  * 3-way group routing (DROP unauthorized / AMBIENT buffer 0-wake / WAKE on @mention or reply)
+  * Optional `hooks.on_record_script` (e.g. `telegram-bridge/plugins/hindsight_sync.py`)
+- Zero third-party pip dependencies (Python 3.10+ standard library only).
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import base64
+import importlib.util
+import json
+import logging
+import os
+import re
+import signal
+import sys
+import time
+import types
+import uuid
+import urllib.error
+import urllib.parse
+import urllib.request
+from collections import deque
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+log = logging.getLogger("tg_muse_gateway")
+
+MAX_IMAGE_BYTES = 2 * 1024 * 1024  # Matches musegadget service.py limit (2 MiB)
+MAX_INBOX_BYTES = 20 * 1024 * 1024  # Telegram Bot API getFile hard limit
+DEFAULT_INBOX_DIR = "/var/lib/tg-muse-inbox"
+DEFAULT_INBOX_RETENTION_SEC = 86400
+INBOX_SAFE_NAME_RE = re.compile(r"[^\w.\- ()\[\]（）]+")
+MAX_SOCKET_LINE = 4 * 1024 * 1024  # Matches musegadget service.py MAX_LOCAL_REQUEST
+TG_MAX_CHARS = 3900
+SESSION_ID_SAFE_RE = re.compile(r"[^A-Za-z0-9-]+")
+DEFAULT_AMBIENT_MAX = 30
+DEFAULT_AMBIENT_WINDOW_SECS = 86400
+DEFAULT_WAKE_TIMEOUT_SEC = 600  # Muse cloud VM cold start takes 2-10 minutes after suspension
+WAKE_PROGRESS_SEC = 30.0        # how often the wake notice is refreshed while waiting
+
+
+def _ensure_dynamic_credentials_shim() -> None:
+    """Provide a fail-loud lazy stub for Muse's sandbox-only `dynamic_credentials` module on VPS."""
+    if "dynamic_credentials" in sys.modules:
+        return
+    try:
+        import dynamic_credentials  # noqa: F401
+        return
+    except ImportError:
+        pass
+    stub = types.ModuleType("dynamic_credentials")
+
+    def _forbidden(*_args, **_kwargs):
+        raise RuntimeError(
+            "dynamic_credentials is only available inside the Meta Muse sandbox; "
+            "gadget-gateway uses bot_token from config.json."
+        )
+
+    def __getattr__(name: str):
+        if name.startswith("__") and name.endswith("__"):
+            raise AttributeError(name)
+        return _forbidden
+
+    stub.__getattr__ = __getattr__  # type: ignore[attr-defined]
+    sys.modules["dynamic_credentials"] = stub
+
+
+def _load_telegram_bot_helpers():
+    """Import markdown_to_telegram_html & split_text from repo's telegram_bot.py if available."""
+    repo_root = Path(__file__).resolve().parent.parent
+    candidate = repo_root / "custom-connectors" / "custom.telegram-bot" / "bin" / "telegram_bot.py"
+    if not candidate.is_file():
+        return None, None, None
+    try:
+        _ensure_dynamic_credentials_shim()
+        spec = importlib.util.spec_from_file_location("_tmb_telegram_bot", candidate)
+        if spec is None or spec.loader is None:
+            return None, None, None
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules["_tmb_telegram_bot"] = mod
+        spec.loader.exec_module(mod)
+        return (
+            getattr(mod, "markdown_to_telegram_html", None),
+            getattr(mod, "split_text", None),
+            getattr(mod, "_is_parse_error", None),
+        )
+    except Exception as exc:
+        log.warning("Could not load telegram_bot.py helpers (using plain fallback): %s", exc)
+        return None, None, None
+
+
+_MD_TO_HTML, _FENCE_SPLIT_TEXT, _IS_PARSE_ERROR = _load_telegram_bot_helpers()
+
+
+@dataclass
+class AccountConfig:
+    name: str
+    bot_token: str
+    socket_path: str
+    systemd_unit: str
+    idle_timeout_sec: int = 600
+    wake_timeout_sec: int = DEFAULT_WAKE_TIMEOUT_SEC
+    reply_timeout_sec: int = 300
+    use_side_chat: bool = False
+    notify_on_wake: bool = True
+    parse_mode: str = "HTML"
+    ambient_max: int = DEFAULT_AMBIENT_MAX
+    ambient_window_sec: int = DEFAULT_AMBIENT_WINDOW_SECS
+    start_cmd: list[str] | None = None
+    stop_cmd: list[str] | None = None
+    is_active_cmd: list[str] | None = None
+
+    def get_start_cmd(self) -> list[str]:
+        return self.start_cmd or ["systemctl", "start", self.systemd_unit]
+
+    def get_stop_cmd(self) -> list[str]:
+        return self.stop_cmd or ["systemctl", "stop", self.systemd_unit]
+
+    def get_is_active_cmd(self) -> list[str]:
+        return self.is_active_cmd or ["systemctl", "is-active", "--quiet", self.systemd_unit]
+
+
+@dataclass
+class GatewayConfig:
+    allowed_user_ids: set[int]
+    allowed_chat_ids: set[int]
+    accounts: list[AccountConfig]
+    poll_timeout_sec: int = 30
+    watchdog_interval_sec: int = 15
+    state_file: str = "/var/lib/tg-muse-gateway/state.json"
+    telegram_api_base: str = "https://api.telegram.org"
+    on_record_script: str | None = None
+    inbox_dir: str = DEFAULT_INBOX_DIR
+    inbox_max_bytes: int = MAX_INBOX_BYTES
+    inbox_retention_sec: int = DEFAULT_INBOX_RETENTION_SEC
+
+
+def sanitize_inbox_filename(raw: str, fallback: str = "file.bin", max_len: int = 96) -> str:
+    """Reduce an arbitrary Telegram file name to a safe basename under the inbox dir."""
+    name = Path(str(raw or "")).name
+    name = INBOX_SAFE_NAME_RE.sub("_", name).strip(" .")
+    if not name or name in (".", ".."):
+        name = fallback
+    stem, dot, ext = name.rpartition(".")
+    if dot and stem and len(ext) <= 12:
+        keep = max(1, max_len - len(ext) - 1)
+        name = f"{stem[:keep]}.{ext}"
+    else:
+        name = name[:max_len]
+    return name or fallback
+
+
+def human_size(num: int) -> str:
+    value = float(max(0, int(num or 0)))
+    for unit in ("B", "KiB", "MiB", "GiB"):
+        if value < 1024 or unit == "GiB":
+            return f"{int(value)} {unit}" if unit == "B" else f"{value:.1f} {unit}"
+        value /= 1024
+    return f"{value:.1f} GiB"
+
+
+ATTACHMENT_KINDS = ("document", "audio", "voice", "video", "video_note", "animation")
+DEFAULT_ATTACHMENT_NAMES = {
+    "audio": "audio.mp3",
+    "voice": "voice.ogg",
+    "video": "video.mp4",
+    "video_note": "video-note.mp4",
+    "animation": "animation.mp4",
+}
+
+
+def describe_attachment(msg: dict[str, Any]) -> dict[str, Any] | None:
+    """Normalise a Telegram attachment (document/audio/voice/video/animation) for the inbox."""
+    for kind in ATTACHMENT_KINDS:
+        item = msg.get(kind)
+        if not item:
+            continue
+        return {
+            "kind": kind,
+            "file_id": item.get("file_id"),
+            "file_name": item.get("file_name") or DEFAULT_ATTACHMENT_NAMES.get(kind, "file.bin"),
+            "mime_type": item.get("mime_type") or "",
+            "size": int(item.get("file_size") or 0),
+        }
+    return None
+
+
+def resolve_socket_path(raw_path: str) -> str:
+    """Resolve socket file path defensively.
+
+    If the configured path points to a directory (e.g. `/run/musegadget-foo`),
+    automatically look for `musegadget.sock` inside it.
+    """
+    p = Path(raw_path)
+    if p.is_dir():
+        return str(p / "musegadget.sock")
+    return raw_path
+
+
+def load_config(path: str | Path) -> GatewayConfig:
+    raw = json.loads(Path(path).read_text(encoding="utf-8"))
+    defaults = raw.get("defaults", {})
+    hooks = raw.get("hooks", {})
+    allowed_users = {int(x) for x in raw.get("allowed_user_ids", [])}
+    allowed_chats = {int(x) for x in raw.get("allowed_chat_ids", [])}
+    if not allowed_users and not allowed_chats:
+        raise ValueError(
+            "Fail-Closed: refusing to start with empty allowed_user_ids and allowed_chat_ids; "
+            "configure at least one authorized Telegram user ID."
+        )
+    accounts: list[AccountConfig] = []
+    for item in raw.get("accounts", []):
+        accounts.append(
+            AccountConfig(
+                name=str(item["name"]),
+                bot_token=str(item["bot_token"]),
+                socket_path=str(item["socket_path"]),
+                systemd_unit=str(item["systemd_unit"]),
+                idle_timeout_sec=int(
+                    item.get("idle_timeout_sec", defaults.get("idle_timeout_sec", 600))
+                ),
+                wake_timeout_sec=int(
+                    item.get(
+                        "wake_timeout_sec",
+                        defaults.get("wake_timeout_sec", DEFAULT_WAKE_TIMEOUT_SEC),
+                    )
+                ),
+                reply_timeout_sec=min(
+                    600,
+                    max(
+                        10,
+                        int(item.get("reply_timeout_sec", defaults.get("reply_timeout_sec", 300))),
+                    ),
+                ),
+                use_side_chat=bool(
+                    item.get("use_side_chat", defaults.get("use_side_chat", False))
+                ),
+                notify_on_wake=bool(
+                    item.get("notify_on_wake", defaults.get("notify_on_wake", True))
+                ),
+                parse_mode=str(item.get("parse_mode", defaults.get("parse_mode", "HTML"))),
+                ambient_max=int(
+                    item.get("ambient_max", defaults.get("ambient_max", DEFAULT_AMBIENT_MAX))
+                ),
+                ambient_window_sec=int(
+                    item.get(
+                        "ambient_window_sec",
+                        defaults.get("ambient_window_sec", DEFAULT_AMBIENT_WINDOW_SECS),
+                    )
+                ),
+                start_cmd=item.get("start_cmd"),
+                stop_cmd=item.get("stop_cmd"),
+                is_active_cmd=item.get("is_active_cmd"),
+            )
+        )
+    if not accounts:
+        raise ValueError("No accounts configured in config file.")
+    on_record = hooks.get("on_record_script") or raw.get("on_record_script")
+    if on_record:
+        on_record = os.path.expanduser(str(on_record))
+    return GatewayConfig(
+        allowed_user_ids=allowed_users,
+        allowed_chat_ids=allowed_chats,
+        accounts=accounts,
+        poll_timeout_sec=int(raw.get("poll_timeout_sec", 30)),
+        watchdog_interval_sec=int(raw.get("watchdog_interval_sec", 15)),
+        state_file=str(raw.get("state_file", "/var/lib/tg-muse-gateway/state.json")),
+        telegram_api_base=str(raw.get("telegram_api_base", "https://api.telegram.org")).rstrip("/"),
+        on_record_script=on_record,
+        inbox_dir=os.path.expanduser(str(raw.get("inbox_dir") or DEFAULT_INBOX_DIR)),
+        inbox_max_bytes=max(
+            MAX_IMAGE_BYTES, int(raw.get("inbox_max_bytes") or MAX_INBOX_BYTES)
+        ),
+        inbox_retention_sec=max(60, int(raw.get("inbox_retention_sec") or DEFAULT_INBOX_RETENTION_SEC)),
+    )
+
+
+def make_session_id(chat_id: int, thread_id: int | None, epoch: int = 0) -> str:
+    """Build a deterministic RFC 4122 UUIDv5 session_id for Muse side chats.
+
+    Muse's backend validates UUID format on side-chat session IDs (non-UUID strings
+    return HTTP 400 instead of 404, preventing musegadget/service.py from creating
+    a fresh side chat). UUIDv5 is 36 chars, matches ^[A-Za-z0-9-]{1,64}$, and is
+    deterministic per (chat_id, thread_id, epoch).
+    """
+    return str(
+        uuid.uuid5(
+            uuid.NAMESPACE_URL,
+            f"telegram-muse-bridge:{chat_id}:{thread_id or 0}:{epoch}",
+        )
+    )
+
+
+def split_telegram_text(text: str, limit: int = TG_MAX_CHARS) -> list[str]:
+    """Split long replies into Telegram-safe chunks (code-fence-aware if telegram_bot.py is present)."""
+    text = text.strip()
+    if not text:
+        return ["(Muse 已完成，但没有返回文字内容)"]
+    if _FENCE_SPLIT_TEXT is not None:
+        return list(_FENCE_SPLIT_TEXT(text, limit=limit))
+    if len(text) <= limit:
+        return [text]
+    chunks: list[str] = []
+    remaining = text
+    while len(remaining) > limit:
+        cut = remaining.rfind("\n\n", 0, limit)
+        if cut < limit // 2:
+            cut = remaining.rfind("\n", 0, limit)
+        if cut < limit // 2:
+            cut = limit
+        chunks.append(remaining[:cut].rstrip())
+        remaining = remaining[cut:].lstrip("\n")
+    if remaining:
+        chunks.append(remaining)
+    return chunks
+
+
+def render_telegram_chunk(chunk: str, parse_mode: str) -> tuple[str, str | None]:
+    """Convert Markdown chunk to Telegram HTML when parse_mode == 'HTML' and helper is loaded."""
+    if parse_mode.upper() == "HTML" and _MD_TO_HTML is not None:
+        return _MD_TO_HTML(chunk), "HTML"
+    return chunk, None
+
+
+class TelegramClient:
+    """Minimal async wrapper around Telegram Bot HTTP API with 429 backoff & HTML fallback."""
+
+    def __init__(self, token: str, api_base: str = "https://api.telegram.org") -> None:
+        self.token = token
+        self.api_base = api_base
+        self.base_url = f"{api_base}/bot{token}"
+        self.file_base_url = f"{api_base}/file/bot{token}"
+
+    def _post_sync(self, method: str, payload: dict[str, Any], timeout: float) -> Any:
+        url = f"{self.base_url}/{method}"
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        for attempt in range(3):
+            req = urllib.request.Request(
+                url,
+                data=body,
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=timeout) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+                if not data.get("ok"):
+                    raise RuntimeError(f"Telegram API {method} failed: {data}")
+                return data["result"]
+            except urllib.error.HTTPError as exc:
+                err_body = exc.read().decode("utf-8", "replace")
+                if exc.code == 429 and attempt < 2:
+                    retry_after = 3
+                    try:
+                        retry_after = int(json.loads(err_body).get("parameters", {}).get("retry_after", 3))
+                    except Exception:
+                        pass
+                    time.sleep(min(retry_after, 15))
+                    continue
+                raise RuntimeError(f"Telegram HTTP {exc.code} on {method}: {err_body}") from exc
+        raise RuntimeError(f"Telegram API {method} exhausted retries")
+
+    async def call(self, method: str, payload: dict[str, Any] | None = None, timeout: float = 20.0) -> Any:
+        return await asyncio.to_thread(self._post_sync, method, payload or {}, timeout)
+
+    async def get_me(self) -> dict[str, Any]:
+        return await self.call("getMe", timeout=15.0)
+
+    async def get_updates(self, offset: int | None, timeout_sec: int) -> list[dict[str, Any]]:
+        payload: dict[str, Any] = {
+            "timeout": timeout_sec,
+            "allowed_updates": ["message"],
+        }
+        if offset is not None:
+            payload["offset"] = offset
+        return await self.call("getUpdates", payload, timeout=timeout_sec + 15.0)
+
+    async def send_chat_action(
+        self, chat_id: int, action: str = "typing", thread_id: int | None = None
+    ) -> None:
+        payload: dict[str, Any] = {"chat_id": chat_id, "action": action}
+        if thread_id is not None:
+            payload["message_thread_id"] = thread_id
+        try:
+            await self.call("sendChatAction", payload, timeout=10.0)
+        except Exception:
+            pass
+
+    async def send_message(
+        self,
+        chat_id: int,
+        text: str,
+        reply_to_message_id: int | None = None,
+        thread_id: int | None = None,
+        parse_mode: str | None = None,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "chat_id": chat_id,
+            "text": text,
+            "disable_web_page_preview": True,
+        }
+        if parse_mode:
+            payload["parse_mode"] = parse_mode
+        if reply_to_message_id is not None:
+            payload["reply_to_message_id"] = reply_to_message_id
+        if thread_id is not None:
+            payload["message_thread_id"] = thread_id
+        try:
+            return await self.call("sendMessage", payload, timeout=20.0)
+        except Exception as exc:
+            err_s = str(exc)
+            is_parse = (
+                _IS_PARSE_ERROR(err_s)
+                if _IS_PARSE_ERROR is not None
+                else ("can't parse entities" in err_s.lower() or "parse" in err_s.lower())
+            )
+            if parse_mode and is_parse:
+                log.warning("Telegram HTML parse error; retrying as plain text: %s", err_s[:200])
+                payload.pop("parse_mode", None)
+                return await self.call("sendMessage", payload, timeout=20.0)
+            raise
+
+    async def delete_message(self, chat_id: int, message_id: int) -> None:
+        try:
+            await self.call(
+                "deleteMessage", {"chat_id": chat_id, "message_id": message_id}, timeout=10.0
+            )
+        except Exception:
+            pass
+
+    async def edit_message(self, chat_id: int, message_id: int, text: str) -> None:
+        try:
+            await self.call(
+                "editMessageText",
+                {
+                    "chat_id": chat_id,
+                    "message_id": message_id,
+                    "text": text,
+                    "disable_web_page_preview": True,
+                },
+                timeout=10.0,
+            )
+        except Exception:
+            pass
+
+    def _download_sync(self, file_path: str, timeout: float, limit: int = MAX_IMAGE_BYTES) -> bytes:
+        url = f"{self.file_base_url}/{urllib.parse.quote(file_path)}"
+        with urllib.request.urlopen(url, timeout=timeout) as resp:
+            return resp.read(limit + 1)
+
+    async def download_file_by_id(
+        self, file_id: str, max_bytes: int = MAX_IMAGE_BYTES
+    ) -> tuple[str, bytes]:
+        info = await self.call("getFile", {"file_id": file_id}, timeout=15.0)
+        file_path = info["file_path"]
+        data = await asyncio.to_thread(self._download_sync, file_path, 120.0, max_bytes)
+        return Path(file_path).name, data
+
+
+class MuseSocketClient:
+    """Talks directly to a running musegadget instance over its Unix socket."""
+
+    def __init__(self, socket_path: str) -> None:
+        self.raw_socket_path = socket_path
+
+    @property
+    def socket_path(self) -> str:
+        return resolve_socket_path(self.raw_socket_path)
+
+    async def request(self, payload: dict[str, Any], timeout: float) -> dict[str, Any]:
+        target = self.socket_path
+        reader, writer = await asyncio.wait_for(
+            asyncio.open_unix_connection(target, limit=MAX_SOCKET_LINE),
+            timeout=min(10.0, timeout),
+        )
+        try:
+            writer.write(json.dumps(payload, ensure_ascii=False).encode("utf-8") + b"\n")
+            await asyncio.wait_for(writer.drain(), timeout=10.0)
+            line = await asyncio.wait_for(reader.readline(), timeout=timeout)
+            if not line:
+                raise ConnectionError("musegadget socket closed without response")
+            return json.loads(line.decode("utf-8"))
+        finally:
+            writer.close()
+            try:
+                await writer.wait_closed()
+            except Exception:
+                pass
+
+    async def probe_ready(self) -> tuple[bool, str | None]:
+        """Check if musegadget is connected and registered with Muse via `muse_name`."""
+        try:
+            res = await self.request({"op": "muse_name"}, timeout=3.0)
+            if res.get("ok"):
+                return True, res.get("muse_name")
+            return False, None
+        except Exception:
+            return False, None
+
+    async def send_and_wait(
+        self,
+        message: str,
+        wait_sec: int,
+        session_id: str | None = None,
+        image: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {"message": message, "wait": wait_sec}
+        if session_id:
+            payload["session_id"] = session_id
+        if image:
+            payload["image"] = image
+        return await self.request(payload, timeout=wait_sec + 30.0)
+
+
+@dataclass
+class AccountRuntime:
+    cfg: AccountConfig
+    tg: TelegramClient
+    sock: MuseSocketClient
+    bot_username: str = ""
+    bot_id: int = 0
+    wake_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    chat_locks: dict[str, asyncio.Lock] = field(default_factory=dict)
+    in_flight: int = 0
+    last_active_at: float = 0.0
+    awake: bool = False
+    muse_name: str | None = None
+    # Per-(chat_id, thread_id) overrides: {"mode": "side"|"main", "epoch": int}
+    chat_sessions: dict[str, dict[str, Any]] = field(default_factory=dict)
+    # 0-wake group ambient buffer keyed by chat_key
+    ambient_buffers: dict[str, deque[dict[str, Any]]] = field(default_factory=dict)
+
+    def _chat_key(self, chat_id: int, thread_id: int | None) -> str:
+        return f"{chat_id}:{thread_id or 0}"
+
+    def get_chat_lock(self, chat_id: int, thread_id: int | None) -> asyncio.Lock:
+        key = self._chat_key(chat_id, thread_id)
+        if key not in self.chat_locks:
+            self.chat_locks[key] = asyncio.Lock()
+        return self.chat_locks[key]
+
+    def append_ambient(self, chat_id: int, thread_id: int | None, sender: str, text: str, ts: float | None = None) -> None:
+        key = self._chat_key(chat_id, thread_id)
+        buf = self.ambient_buffers.setdefault(key, deque(maxlen=max(1, self.cfg.ambient_max)))
+        buf.append({"sender": sender, "text": text[:500], "ts": ts if ts is not None else time.time()})
+
+    def pop_ambient_context(self, chat_id: int, thread_id: int | None, now: float | None = None) -> list[dict[str, Any]]:
+        key = self._chat_key(chat_id, thread_id)
+        buf = self.ambient_buffers.pop(key, None)
+        if not buf:
+            return []
+        cutoff = (now if now is not None else time.time()) - self.cfg.ambient_window_sec
+        return [item for item in buf if item["ts"] >= cutoff]
+
+    def _session_pref(self, key: str) -> dict[str, Any]:
+        pref = self.chat_sessions.get(key)
+        if not isinstance(pref, dict):
+            pref = {}
+        pref.setdefault("created", {})
+        pref.setdefault("labels", {})
+        return pref
+
+    @staticmethod
+    def _fmt_ts(ts: Any) -> str:
+        try:
+            return time.strftime("%m-%d %H:%M", time.localtime(float(ts)))
+        except (TypeError, ValueError, OSError):
+            return "时间未知"
+
+    def resolve_session_id(self, chat_id: int, thread_id: int | None) -> str | None:
+        key = self._chat_key(chat_id, thread_id)
+        pref = self.chat_sessions.get(key)
+        mode = pref.get("mode") if pref else ("side" if self.cfg.use_side_chat else "main")
+        if mode == "main":
+            return None
+        epoch = int(pref.get("epoch", 0)) if pref else 0
+        return make_session_id(chat_id, thread_id, epoch)
+
+    def start_new_session(self, chat_id: int, thread_id: int | None) -> str:
+        key = self._chat_key(chat_id, thread_id)
+        prev = self._session_pref(key)
+        epoch = int(prev.get("epoch", 0)) + 1
+        prev["created"][str(epoch)] = time.time()
+        prev["mode"] = "side"
+        prev["epoch"] = epoch
+        self.chat_sessions[key] = prev
+        return make_session_id(chat_id, thread_id, epoch)
+
+    def select_session(self, chat_id: int, thread_id: int | None, epoch: int) -> str | None:
+        key = self._chat_key(chat_id, thread_id)
+        prev = self._session_pref(key)
+        if epoch < 1 or epoch > int(prev.get("epoch", 0)):
+            return None
+        prev["mode"] = "side"
+        prev["epoch"] = epoch
+        self.chat_sessions[key] = prev
+        return make_session_id(chat_id, thread_id, epoch)
+
+    def rename_session(self, chat_id: int, thread_id: int | None, epoch: int, label: str) -> bool:
+        key = self._chat_key(chat_id, thread_id)
+        prev = self._session_pref(key)
+        if epoch < 1 or epoch > int(prev.get("epoch", 0)):
+            return False
+        prev["labels"][str(epoch)] = label[:40]
+        self.chat_sessions[key] = prev
+        return True
+
+    def list_sessions(self, chat_id: int, thread_id: int | None) -> tuple[list[dict[str, Any]], str, int]:
+        key = self._chat_key(chat_id, thread_id)
+        prev = self._session_pref(key)
+        total = int(prev.get("epoch", 0))
+        mode = prev.get("mode") or ("side" if self.cfg.use_side_chat else "main")
+        current = int(prev.get("epoch", 0)) if mode == "side" else 0
+        items: list[dict[str, Any]] = []
+        for epoch in range(1, total + 1):
+            items.append(
+                {
+                    "epoch": epoch,
+                    "id": make_session_id(chat_id, thread_id, epoch),
+                    "created": prev["created"].get(str(epoch)),
+                    "label": prev["labels"].get(str(epoch)),
+                }
+            )
+        return items, mode, current
+
+    def use_main_session(self, chat_id: int, thread_id: int | None) -> None:
+        key = self._chat_key(chat_id, thread_id)
+        prev = self._session_pref(key)
+        prev["mode"] = "main"
+        self.chat_sessions[key] = prev
+
+    async def _run_cmd(self, cmd: list[str], timeout: float = 20.0) -> tuple[int, str, str]:
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        try:
+            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+        except asyncio.TimeoutError:
+            proc.kill()
+            await proc.communicate()
+            raise TimeoutError(f"Command timed out: {' '.join(cmd)}")
+        return (
+            proc.returncode or 0,
+            stdout.decode("utf-8", "replace").strip(),
+            stderr.decode("utf-8", "replace").strip(),
+        )
+
+    async def is_service_active(self) -> bool:
+        rc, _, _ = await self._run_cmd(self.cfg.get_is_active_cmd(), timeout=10.0)
+        return rc == 0
+
+    async def ensure_awake(self) -> tuple[bool, bool]:
+        """Ensure musegadget service is started and registered. Returns (ready, was_woken_now)."""
+        ready, name = await self.sock.probe_ready()
+        if ready:
+            self.awake = True
+            self.muse_name = name
+            self.last_active_at = time.monotonic()
+            return True, False
+
+        async with self.wake_lock:
+            ready, name = await self.sock.probe_ready()
+            if ready:
+                self.awake = True
+                self.muse_name = name
+                self.last_active_at = time.monotonic()
+                return True, False
+
+            log.info("[%s] Waking up %s ...", self.cfg.name, self.cfg.systemd_unit)
+            rc, _, err = await self._run_cmd(self.cfg.get_start_cmd(), timeout=20.0)
+            if rc != 0:
+                raise RuntimeError(f"Failed to start {self.cfg.systemd_unit} (rc={rc}): {err}")
+
+            deadline = time.monotonic() + self.cfg.wake_timeout_sec
+            while time.monotonic() < deadline:
+                ready, name = await self.sock.probe_ready()
+                if ready:
+                    self.awake = True
+                    self.muse_name = name
+                    self.last_active_at = time.monotonic()
+                    log.info(
+                        "[%s] Ready (muse_name=%s, socket=%s)",
+                        self.cfg.name,
+                        name or "unknown",
+                        self.sock.socket_path,
+                    )
+                    return True, True
+                await asyncio.sleep(1.0)
+
+            raise TimeoutError(
+                f"{self.cfg.systemd_unit} started, but did not connect to Muse within "
+                f"{self.cfg.wake_timeout_sec}s (socket={self.sock.socket_path})."
+            )
+
+    async def sleep_now(self, reason: str = "idle") -> bool:
+        async with self.wake_lock:
+            if self.in_flight > 0:
+                return False
+            active = await self.is_service_active()
+            if not active and not self.awake:
+                return False
+            log.info("[%s] Stopping %s (reason=%s)", self.cfg.name, self.cfg.systemd_unit, reason)
+            rc, _, err = await self._run_cmd(self.cfg.get_stop_cmd(), timeout=20.0)
+            if rc != 0:
+                log.warning("[%s] Failed to stop %s (rc=%d): %s", self.cfg.name, self.cfg.systemd_unit, rc, err)
+                return False
+            self.awake = False
+            self.last_active_at = 0.0
+            return True
+
+
+class Gateway:
+    def __init__(self, cfg: GatewayConfig) -> None:
+        self.cfg = cfg
+        self.stop_event = asyncio.Event()
+        self.runtimes: list[AccountRuntime] = []
+        self.offsets: dict[str, int] = {}
+        self.sessions_state: dict[str, dict[str, Any]] = {}
+        self._load_state()
+
+    def _load_state(self) -> None:
+        p = Path(self.cfg.state_file)
+        if not p.exists():
+            return
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+            self.offsets = {str(k): int(v) for k, v in data.get("offsets", {}).items()}
+            sessions = data.get("sessions", {})
+            if isinstance(sessions, dict):
+                self.sessions_state = sessions
+        except Exception as exc:
+            log.warning("Could not load state file %s: %s", p, exc)
+
+    def _remember_sessions(self, rt: AccountRuntime) -> None:
+        self.sessions_state[rt.cfg.name] = rt.chat_sessions
+        self._save_state()
+
+    def _save_state(self) -> None:
+        p = Path(self.cfg.state_file)
+        try:
+            p.parent.mkdir(parents=True, exist_ok=True)
+            tmp = p.with_suffix(".tmp")
+            payload = {"offsets": self.offsets, "sessions": self.sessions_state}
+            tmp.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+            os.chmod(tmp, 0o600)
+            tmp.replace(p)
+        except Exception as exc:
+            log.warning("Could not save state file %s: %s", p, exc)
+
+    def _is_authorized(self, msg: dict[str, Any]) -> bool:
+        user_id = msg.get("from", {}).get("id")
+        chat_id = msg.get("chat", {}).get("id")
+        if user_id is not None and int(user_id) in self.cfg.allowed_user_ids:
+            return True
+        if chat_id is not None and int(chat_id) in self.cfg.allowed_chat_ids:
+            return True
+        return False
+
+    def route_group_message(self, rt: AccountRuntime, msg: dict[str, Any], text: str) -> tuple[str, str]:
+        """3-way routing for authorized messages: returns ('WAKE'|'AMBIENT', cleaned_text)."""
+        chat_type = msg.get("chat", {}).get("type", "private")
+        if chat_type == "private":
+            return "WAKE", text
+
+        reply_from = msg.get("reply_to_message", {}).get("from", {})
+        if reply_from and reply_from.get("id") == rt.bot_id:
+            return "WAKE", text
+
+        if rt.bot_username:
+            mention = f"@{rt.bot_username}"
+            if mention.lower() in text.lower():
+                cleaned = re.sub(re.escape(mention), "", text, flags=re.IGNORECASE).strip()
+                return "WAKE", cleaned
+
+        return "AMBIENT", text
+
+    async def _fire_on_record_hook(
+        self,
+        rt: AccountRuntime,
+        chat_id: int,
+        thread_id: int | None,
+        source_message_id: int,
+        role: str,
+        text: str,
+    ) -> None:
+        script = self.cfg.on_record_script
+        if not script or not Path(script).is_file():
+            return
+        event = {
+            "agent_name": rt.cfg.name,
+            "chat_id": chat_id,
+            "message_thread_id": thread_id,
+            "source_message_id": source_message_id,
+            "entry": {
+                "role": role,
+                "text": text,
+                "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                "message_id": source_message_id,
+            },
+        }
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                sys.executable,
+                script,
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            _, stderr = await asyncio.wait_for(
+                proc.communicate(json.dumps(event, ensure_ascii=False).encode("utf-8")),
+                timeout=20.0,
+            )
+            if proc.returncode != 0:
+                log.warning("[%s] on_record_script rc=%d: %s", rt.cfg.name, proc.returncode, stderr.decode("utf-8", "replace")[:200])
+        except Exception as exc:
+            log.warning("[%s] on_record_script failed: %s", rt.cfg.name, exc)
+
+    def _inbox_dir_for(self, rt: AccountRuntime) -> Path:
+        folder = Path(self.cfg.inbox_dir) / rt.cfg.name
+        folder.mkdir(parents=True, exist_ok=True)
+        # `muse` (MUSEGADGET_RUN_AS) runs device commands as an unprivileged account;
+        # it needs traverse+read on the inbox but must not be able to write it.
+        try:
+            os.chmod(Path(self.cfg.inbox_dir), 0o755)
+            os.chmod(folder, 0o755)
+        except OSError as exc:
+            log.warning("[%s] could not relax inbox permissions: %s", rt.cfg.name, exc)
+        return folder
+
+    def _prune_inbox(self) -> None:
+        root = Path(self.cfg.inbox_dir)
+        if not root.is_dir():
+            return
+        cutoff = time.time() - self.cfg.inbox_retention_sec
+        removed = 0
+        for entry in root.rglob("*"):
+            try:
+                if entry.is_file() and entry.stat().st_mtime < cutoff:
+                    entry.unlink()
+                    removed += 1
+            except OSError:
+                pass
+        if removed:
+            log.info("Pruned %d expired inbox file(s)", removed)
+
+    def _build_attachment_prompt(
+        self, path: Path, attachment: dict[str, Any], caption: str
+    ) -> str:
+        labels = {
+            "document": "文件",
+            "audio": "音频",
+            "voice": "语音",
+            "video": "视频",
+            "video_note": "视频消息",
+            "animation": "动图",
+        }
+        label = labels.get(attachment.get("kind"), "文件")
+        try:
+            size_text = human_size(path.stat().st_size)
+        except OSError:
+            size_text = human_size(attachment.get("size") or 0)
+        lines = [
+            f"[用户通过 Telegram 发来一个{label}]",
+            f"文件名：{path.name}",
+            f"大小：{size_text}",
+        ]
+        if attachment.get("mime_type"):
+            lines.append(f"类型：{attachment['mime_type']}")
+        lines += [
+            f"本机绝对路径：{path}",
+            "",
+            "这个文件已经下载到本机磁盘（与你运行在同一台设备），可以直接用设备命令读取：",
+            '1. file.read：{"path": "<上面的绝对路径>", "offset": 0, "limit": 65536} '
+            "→ 返回 data_b64 / next_offset / eof；没读完就带 next_offset 继续，直到 eof 为 true（单次最多 64 KiB）。",
+            '2. system.run：{"command": "..."} 在本机 bash 执行，适合先解压、统计或抽取文本（单个输出流上限 96 KiB，超时默认 120s）。',
+            "",
+            f"说明：该路径仅本机可访问，{self.cfg.inbox_retention_sec // 3600} 小时后自动删除；"
+            f"单文件上限 {human_size(self.cfg.inbox_max_bytes)}。",
+        ]
+        if caption:
+            lines += ["", f"用户附带的话：{caption}"]
+        return "\n".join(lines)
+
+    async def _save_attachment(
+        self, rt: AccountRuntime, attachment: dict[str, Any]
+    ) -> tuple[Path | None, str, dict[str, str] | None]:
+        """Download a Telegram attachment to this host's inbox.
+
+        Returns (path, error, inline_image). Image documents small enough for the
+        Muse image channel are returned inline instead of being written to disk.
+        """
+        announced = attachment.get("size") or 0
+        if announced and announced > self.cfg.inbox_max_bytes:
+            return (
+                None,
+                f"文件太大（{human_size(announced)}），机器人最多只能下载 {human_size(self.cfg.inbox_max_bytes)}。",
+                None,
+            )
+        try:
+            _, data = await rt.tg.download_file_by_id(
+                attachment["file_id"], self.cfg.inbox_max_bytes
+            )
+        except Exception as exc:
+            return None, f"下载文件失败：{exc}", None
+        if len(data) > self.cfg.inbox_max_bytes:
+            return (
+                None,
+                f"文件太大（超过 {human_size(self.cfg.inbox_max_bytes)}），Telegram 不允许机器人下载。",
+                None,
+            )
+
+        mime = (attachment.get("mime_type") or "").lower()
+        name = attachment.get("file_name") or "file.bin"
+        if mime.startswith("image/") and len(data) <= MAX_IMAGE_BYTES:
+            if mime == "image/png":
+                ext = ".png"
+            elif mime == "image/webp":
+                ext = ".webp"
+            else:
+                ext = ".jpg"
+            inline_name = Path(name).stem or "image"
+            return (
+                None,
+                "",
+                {
+                    "filename": f"{sanitize_inbox_filename(inline_name, 'image')}{ext}",
+                    "mime_type": mime,
+                    "data_base64": base64.b64encode(data).decode("ascii"),
+                },
+            )
+
+        folder = self._inbox_dir_for(rt)
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        path = folder / f"{stamp}-{sanitize_inbox_filename(name)}"
+        try:
+            path.write_bytes(data)
+            os.chmod(path, 0o644)
+        except OSError as exc:
+            return None, f"写入本机失败：{exc}", None
+        self._prune_inbox()
+        log.info("[%s] saved attachment to %s (%s)", rt.cfg.name, path, human_size(len(data)))
+        return path, "", None
+
+    async def _extract_image(self, rt: AccountRuntime, msg: dict[str, Any]) -> dict[str, str] | None:
+        photos = msg.get("photo")
+        if not photos:
+            return None
+        for photo in reversed(photos):
+            size = photo.get("file_size", 0)
+            if size and size > MAX_IMAGE_BYTES:
+                continue
+            filename, data = await rt.tg.download_file_by_id(photo["file_id"])
+            if len(data) <= MAX_IMAGE_BYTES:
+                ext = Path(filename).suffix.lower()
+                mime = "image/png" if ext == ".png" else "image/webp" if ext == ".webp" else "image/jpeg"
+                return {
+                    "filename": filename or "photo.jpg",
+                    "mime_type": mime,
+                    "data_base64": base64.b64encode(data).decode("ascii"),
+                }
+        return None
+
+    async def _handle_command(
+        self, rt: AccountRuntime, cmd: str, chat_id: int, thread_id: int | None, msg_id: int
+    ) -> bool:
+        base_cmd = cmd.split()[0].split("@")[0].lower()
+        if base_cmd == "/status":
+            active = await rt.is_service_active()
+            ready, name = await rt.sock.probe_ready() if active else (False, None)
+            sid = rt.resolve_session_id(chat_id, thread_id) or "main (主对话)"
+            if ready:
+                idle_left = max(0, int(rt.cfg.idle_timeout_sec - (time.monotonic() - rt.last_active_at)))
+                status_line = f"🟢 在线 ({name or rt.cfg.name})，空闲约 {idle_left}s 后自动休眠"
+            elif active:
+                status_line = "🟡 服务已启动，正在连接 Muse..."
+            else:
+                status_line = "💤 已休眠（未连接 Muse，发消息自动唤醒）"
+            text = (
+                f"账号：{rt.cfg.name}\n"
+                f"状态：{status_line}\n"
+                f"当前会话：{sid}\n"
+                f"空闲休眠：{rt.cfg.idle_timeout_sec}s"
+            )
+            await rt.tg.send_message(chat_id, text, reply_to_message_id=msg_id, thread_id=thread_id)
+            return True
+
+        if base_cmd == "/sleep":
+            if rt.in_flight > 0:
+                await rt.tg.send_message(
+                    chat_id, "⏳ 当前还有回复在进行中，结束后会自动休眠。", reply_to_message_id=msg_id, thread_id=thread_id
+                )
+            else:
+                stopped = await rt.sleep_now(reason="manual /sleep")
+                reply = "💤 已立即休眠，已断开 Muse 连接。" if stopped else "💤 本来就处于休眠状态。"
+                await rt.tg.send_message(chat_id, reply, reply_to_message_id=msg_id, thread_id=thread_id)
+            return True
+
+        if base_cmd == "/new":
+            sid = rt.start_new_session(chat_id, thread_id)
+            self._remember_sessions(rt)
+            total = len(rt.list_sessions(chat_id, thread_id)[0])
+            await rt.tg.send_message(
+                chat_id,
+                f"🆕 已创建第 {total} 个侧会话：{sid[:8]}…（尚未唤醒 Muse，发下一条消息时生效）\n"
+                f"之后用 /sessions 查看列表、/use {total} 切回来。",
+                reply_to_message_id=msg_id,
+                thread_id=thread_id,
+            )
+            return True
+
+        if base_cmd == "/main":
+            rt.use_main_session(chat_id, thread_id)
+            self._remember_sessions(rt)
+            await rt.tg.send_message(
+                chat_id,
+                "💬 已切回 Muse 主对话（发下一条消息时生效）",
+                reply_to_message_id=msg_id,
+                thread_id=thread_id,
+            )
+            return True
+
+        if base_cmd in ("/sessions", "/chats", "/list"):
+            items, mode, current = rt.list_sessions(chat_id, thread_id)
+            if not items:
+                text = "还没有侧会话。发 /new 新建一个，之后可以在这里查看和切换。"
+            else:
+                lines = [f"🧵 侧会话 · 共 {len(items)} 个", ""]
+                if mode == "main":
+                    lines.append("▶ 0. 主对话（当前）")
+                for it in items:
+                    mark = "▶" if it["epoch"] == current else "  "
+                    name = it["label"] or f"会话 {it['epoch']}"
+                    lines.append(f"{mark} {it['epoch']}. {name}")
+                    lines.append(f"     {it['id'][:8]}… · {rt._fmt_ts(it['created'])}")
+                lines.append("")
+                if mode == "side":
+                    lines.append(f"当前在 {current} 号侧会话")
+                lines.append("切换 /use <序号> · 回主对话 /main · 重命名 /rename <序号> <名称>")
+                text = "\n".join(lines)
+            await rt.tg.send_message(chat_id, text, reply_to_message_id=msg_id, thread_id=thread_id)
+            return True
+
+        if base_cmd in ("/use", "/switch"):
+            parts = cmd.split()
+            if len(parts) < 2 or not parts[1].isdigit():
+                await rt.tg.send_message(
+                    chat_id,
+                    "用法：/use <序号>，序号 0 代表主对话。先发 /sessions 看列表。",
+                    reply_to_message_id=msg_id,
+                    thread_id=thread_id,
+                )
+                return True
+            epoch = int(parts[1])
+            if epoch == 0:
+                rt.use_main_session(chat_id, thread_id)
+                self._remember_sessions(rt)
+                await rt.tg.send_message(
+                    chat_id, "💬 已切回 Muse 主对话（下一条消息生效）", reply_to_message_id=msg_id, thread_id=thread_id
+                )
+                return True
+            sid = rt.select_session(chat_id, thread_id, epoch)
+            if not sid:
+                await rt.tg.send_message(
+                    chat_id,
+                    f"没有 {epoch} 号侧会话，发 /sessions 查看现有列表。",
+                    reply_to_message_id=msg_id,
+                    thread_id=thread_id,
+                )
+                return True
+            self._remember_sessions(rt)
+            await rt.tg.send_message(
+                chat_id,
+                f"✅ 已切换到 {epoch} 号侧会话 {sid[:8]}…（下一条消息生效）",
+                reply_to_message_id=msg_id,
+                thread_id=thread_id,
+            )
+            return True
+
+        if base_cmd == "/rename":
+            parts = cmd.split(maxsplit=2)
+            if len(parts) < 3 or not parts[1].isdigit():
+                await rt.tg.send_message(
+                    chat_id, "用法：/rename <序号> <名称>", reply_to_message_id=msg_id, thread_id=thread_id
+                )
+                return True
+            epoch = int(parts[1])
+            label = parts[2].strip()
+            ok = rt.rename_session(chat_id, thread_id, epoch, label)
+            if ok:
+                self._remember_sessions(rt)
+            await rt.tg.send_message(
+                chat_id,
+                f"✅ {epoch} 号已命名为「{label}」" if ok else f"没有 {epoch} 号侧会话。",
+                reply_to_message_id=msg_id,
+                thread_id=thread_id,
+            )
+            return True
+
+        if base_cmd in ("/start", "/help"):
+            help_text = (
+                f"Muse 按需唤醒网关 v3.0.5 · 账号 {rt.cfg.name}\n\n"
+                "直接发文字、图片或文件（≤20 MiB）即可自动唤醒 Muse 并对话，空闲后自动断连休眠。\n云 VM 休眠后首次唤醒需 2–10 分钟（冷启动），等待期间我会持续更新进度。\n"
+                "文件会下载到本机 inbox，并把绝对路径交给 Muse 用 file.read / system.run 读取。\n"
+                "可用命令（不会唤醒 Muse）：\n"
+                "/status — 查看在线/休眠状态与倒计时\n"
+                "/sleep — 立即断开 Muse 进入休眠\n"
+                "/sessions — 列出已有侧会话\n"
+                "/use <序号> — 切换到指定侧会话（0 = 主对话）\n"
+                "/new — 新建一个侧会话并切换过去\n"
+                "/rename <序号> <名称> — 给侧会话起名\n"
+                "/main — 切回 Muse 主对话"
+            )
+            await rt.tg.send_message(chat_id, help_text, reply_to_message_id=msg_id, thread_id=thread_id)
+            return True
+
+        return False
+
+    async def _typing_loop(self, rt: AccountRuntime, chat_id: int, thread_id: int | None, stop: asyncio.Event) -> None:
+        while not stop.is_set():
+            await rt.tg.send_chat_action(chat_id, "typing", thread_id=thread_id)
+            try:
+                await asyncio.wait_for(stop.wait(), timeout=4.0)
+            except asyncio.TimeoutError:
+                pass
+
+    async def _wake_progress_loop(
+        self,
+        rt: AccountRuntime,
+        chat_id: int,
+        message_id: int,
+        start_ts: float,
+        stop: asyncio.Event,
+    ) -> None:
+        """Refresh the wake notice so a long VM cold start never looks like silence."""
+        while not stop.is_set():
+            try:
+                await asyncio.wait_for(stop.wait(), timeout=WAKE_PROGRESS_SEC)
+            except asyncio.TimeoutError:
+                pass
+            if stop.is_set():
+                return
+            waited = int(time.monotonic() - start_ts)
+            await rt.tg.edit_message(
+                chat_id,
+                message_id,
+                f"⏳ 正在唤醒 {rt.cfg.name} … 已等待 {waited // 60}分{waited % 60:02d}秒\n"
+                "（Muse 云 VM 冷启动通常 2–10 分钟，就绪后会立刻回复）",
+            )
+
+    async def _process_message(self, rt: AccountRuntime, msg: dict[str, Any]) -> None:
+        if not self._is_authorized(msg):
+            log.debug("[%s] DROP unauthorized message from %s", rt.cfg.name, msg.get("from", {}).get("id"))
+            return
+
+        chat_id = int(msg["chat"]["id"])
+        msg_id = int(msg["message_id"])
+        thread_id = msg.get("message_thread_id")
+        raw_text = (msg.get("text") or msg.get("caption") or "").strip()
+        has_photo = bool(msg.get("photo"))
+        attachment = describe_attachment(msg)
+        has_file = attachment is not None
+
+        if not raw_text and not has_photo and not has_file:
+            return
+
+        if raw_text.startswith("/"):
+            if await self._handle_command(rt, raw_text, chat_id, thread_id, msg_id):
+                return
+
+        outcome, cleaned_text = self.route_group_message(rt, msg, raw_text)
+        if outcome == "AMBIENT":
+            sender = (
+                msg.get("from", {}).get("username")
+                or msg.get("from", {}).get("first_name")
+                or str(msg.get("from", {}).get("id", "user"))
+            )
+            if raw_text:
+                rt.append_ambient(chat_id, thread_id, sender, raw_text)
+            return
+
+        if not cleaned_text and has_photo:
+            cleaned_text = "请看这张图片。"
+        if not cleaned_text and has_file:
+            cleaned_text = f"[文件] {attachment['file_name']}"
+
+        # Buffered group ambient context is prepended later, once the final
+        # prompt (which may include a saved file path) is known.
+        ambient_items = rt.pop_ambient_context(chat_id, thread_id)
+        outbound_text = cleaned_text
+
+        chat_lock = rt.get_chat_lock(chat_id, thread_id)
+        async with chat_lock:
+            rt.in_flight += 1
+            typing_stop = asyncio.Event()
+            typing_task = asyncio.create_task(self._typing_loop(rt, chat_id, thread_id, typing_stop))
+            wake_notice_id: int | None = None
+            wake_progress_stop = asyncio.Event()
+            wake_progress_task: asyncio.Task | None = None
+            try:
+                ready_now, _ = await rt.sock.probe_ready()
+                if not ready_now and rt.cfg.notify_on_wake:
+                    notice = await rt.tg.send_message(
+                        chat_id,
+                        f"⏳ 正在唤醒 {rt.cfg.name} …\n"
+                        "（Muse 云 VM 冷启动通常 2–10 分钟，就绪后会立刻回复）",
+                        reply_to_message_id=msg_id,
+                        thread_id=thread_id,
+                    )
+                    wake_notice_id = notice.get("message_id")
+                    if wake_notice_id is not None:
+                        wake_progress_task = asyncio.create_task(
+                            self._wake_progress_loop(
+                                rt, chat_id, wake_notice_id, time.monotonic(), wake_progress_stop
+                            )
+                        )
+
+                await rt.ensure_awake()
+                rt.last_active_at = time.monotonic()
+
+                wake_progress_stop.set()
+                if wake_progress_task is not None:
+                    wake_progress_task.cancel()
+                    await asyncio.gather(wake_progress_task, return_exceptions=True)
+                    wake_progress_task = None
+
+                image_payload = None
+                if has_photo:
+                    image_payload = await self._extract_image(rt, msg)
+                elif has_file:
+                    saved_path, save_error, inline_image = await self._save_attachment(rt, attachment)
+                    if save_error:
+                        if wake_notice_id is not None:
+                            await rt.tg.delete_message(chat_id, wake_notice_id)
+                            wake_notice_id = None
+                        await rt.tg.send_message(
+                            chat_id,
+                            f"❌ {save_error}",
+                            reply_to_message_id=msg_id,
+                            thread_id=thread_id,
+                        )
+                        return
+                    if inline_image is not None:
+                        image_payload = inline_image
+                    elif saved_path is not None:
+                        outbound_text = self._build_attachment_prompt(
+                            saved_path, attachment, raw_text
+                        )
+
+                if ambient_items:
+                    ctx_lines = "\n".join(f"- {it['sender']}: {it['text']}" for it in ambient_items)
+                    outbound_text = f"[群聊近期上下文]\n{ctx_lines}\n\n[当前向你提问]\n{outbound_text}"
+
+                session_id = rt.resolve_session_id(chat_id, thread_id)
+
+                result = await rt.sock.send_and_wait(
+                    message=outbound_text,
+                    wait_sec=rt.cfg.reply_timeout_sec,
+                    session_id=session_id,
+                    image=image_payload,
+                )
+                rt.last_active_at = time.monotonic()
+
+                if wake_notice_id is not None:
+                    await rt.tg.delete_message(chat_id, wake_notice_id)
+                    wake_notice_id = None
+
+                if not result.get("ok"):
+                    err = result.get("error") or str(result)
+                    await rt.tg.send_message(
+                        chat_id,
+                        f"⚠️ 发送失败：{err}",
+                        reply_to_message_id=msg_id,
+                        thread_id=thread_id,
+                    )
+                    return
+
+                reply_text = result.get("reply")
+                if not isinstance(reply_text, str):
+                    detail = result.get("detail") or "未收到回复"
+                    await rt.tg.send_message(
+                        chat_id,
+                        f"⚠️ 消息已送达 Muse，但未等到回复：{detail}",
+                        reply_to_message_id=msg_id,
+                        thread_id=thread_id,
+                    )
+                    return
+
+                if result.get("partial"):
+                    reply_text += f"\n\n[注：等待超时，Muse 可能仍在继续生成 ({result.get('detail', '')})]"
+
+                for idx, chunk in enumerate(split_telegram_text(reply_text)):
+                    rendered, mode = render_telegram_chunk(chunk, rt.cfg.parse_mode)
+                    await rt.tg.send_message(
+                        chat_id,
+                        rendered,
+                        reply_to_message_id=msg_id if idx == 0 else None,
+                        thread_id=thread_id,
+                        parse_mode=mode,
+                    )
+
+                if self.cfg.on_record_script:
+                    asyncio.create_task(
+                        self._fire_on_record_hook(rt, chat_id, thread_id, msg_id, "user", cleaned_text)
+                    )
+                    asyncio.create_task(
+                        self._fire_on_record_hook(rt, chat_id, thread_id, msg_id, "assistant", reply_text)
+                    )
+            except TimeoutError as exc:
+                log.warning("[%s] Wake timed out: %s", rt.cfg.name, exc)
+                if wake_notice_id is not None:
+                    await rt.tg.delete_message(chat_id, wake_notice_id)
+                await rt.tg.send_message(
+                    chat_id,
+                    f"❌ Muse 云 VM 在 {rt.cfg.wake_timeout_sec} 秒内仍未上线（{rt.cfg.name}）。\n"
+                    "本机 musegadget 服务还在后台持续重连；打开 Muse 网页端或 APP 进入该账号可立刻把 VM 唤醒，"
+                    "就绪后再发一次即可。",
+                    reply_to_message_id=msg_id,
+                    thread_id=thread_id,
+                )
+            except Exception as exc:
+                log.exception("[%s] Error handling message", rt.cfg.name)
+                if wake_notice_id is not None:
+                    await rt.tg.delete_message(chat_id, wake_notice_id)
+                await rt.tg.send_message(
+                    chat_id,
+                    f"❌ 处理失败：{exc}",
+                    reply_to_message_id=msg_id,
+                    thread_id=thread_id,
+                )
+            finally:
+                wake_progress_stop.set()
+                if wake_progress_task is not None:
+                    wake_progress_task.cancel()
+                    await asyncio.gather(wake_progress_task, return_exceptions=True)
+                typing_stop.set()
+                typing_task.cancel()
+                await asyncio.gather(typing_task, return_exceptions=True)
+                rt.in_flight -= 1
+                rt.last_active_at = time.monotonic()
+
+    async def _poll_account(self, rt: AccountRuntime) -> None:
+        while not self.stop_event.is_set():
+            try:
+                me = await rt.tg.get_me()
+                rt.bot_username = me.get("username", "")
+                rt.bot_id = int(me.get("id", 0))
+                log.info(
+                    "[%s] Telegram bot online: @%s (unit=%s, socket=%s, idle=%ds)",
+                    rt.cfg.name,
+                    rt.bot_username,
+                    rt.cfg.systemd_unit,
+                    rt.sock.socket_path,
+                    rt.cfg.idle_timeout_sec,
+                )
+                break
+            except Exception as exc:
+                log.warning("[%s] getMe failed, retrying in 5s: %s", rt.cfg.name, exc)
+                await asyncio.sleep(5.0)
+
+        backoff = 2.0
+        while not self.stop_event.is_set():
+            try:
+                offset = self.offsets.get(rt.cfg.name)
+                updates = await rt.tg.get_updates(offset, self.cfg.poll_timeout_sec)
+                backoff = 2.0
+                for upd in updates:
+                    upd_id = int(upd["update_id"])
+                    self.offsets[rt.cfg.name] = upd_id + 1
+                    self._save_state()
+                    msg = upd.get("message")
+                    if msg:
+                        asyncio.create_task(self._process_message(rt, msg))
+            except asyncio.CancelledError:
+                break
+            except Exception as exc:
+                log.warning("[%s] getUpdates error (retry in %.0fs): %s", rt.cfg.name, backoff, exc)
+                try:
+                    await asyncio.wait_for(self.stop_event.wait(), timeout=backoff)
+                except asyncio.TimeoutError:
+                    pass
+                backoff = min(backoff * 2, 30.0)
+
+    async def _idle_watchdog(self) -> None:
+        while not self.stop_event.is_set():
+            try:
+                await asyncio.wait_for(self.stop_event.wait(), timeout=self.cfg.watchdog_interval_sec)
+                break
+            except asyncio.TimeoutError:
+                pass
+            now = time.monotonic()
+            for rt in self.runtimes:
+                if rt.in_flight > 0:
+                    continue
+                if rt.awake and rt.last_active_at > 0 and (now - rt.last_active_at) >= rt.cfg.idle_timeout_sec:
+                    await rt.sleep_now(reason=f"idle {rt.cfg.idle_timeout_sec}s")
+
+    async def run(self) -> None:
+        log.info(
+            "Gateway v3.0.5 starting (HTML renderer: %s, fence splitter: %s)",
+            "enabled" if _MD_TO_HTML is not None else "fallback-plain",
+            "enabled" if _FENCE_SPLIT_TEXT is not None else "fallback-basic",
+        )
+        self._prune_inbox()
+        log.info(
+            "File inbox: %s (max %s per file, retention %ds)",
+            self.cfg.inbox_dir,
+            human_size(self.cfg.inbox_max_bytes),
+            self.cfg.inbox_retention_sec,
+        )
+        for acc in self.cfg.accounts:
+            rt = AccountRuntime(
+                cfg=acc,
+                tg=TelegramClient(acc.bot_token, self.cfg.telegram_api_base),
+                sock=MuseSocketClient(acc.socket_path),
+            )
+            saved_sessions = self.sessions_state.get(acc.name)
+            if isinstance(saved_sessions, dict):
+                rt.chat_sessions.update(saved_sessions)
+            if await rt.is_service_active():
+                rt.awake = True
+                rt.last_active_at = time.monotonic()
+                log.info(
+                    "[%s] Found running unit on startup; will auto-sleep after %ds idle",
+                    acc.name,
+                    acc.idle_timeout_sec,
+                )
+            self.runtimes.append(rt)
+
+        tasks = [asyncio.create_task(self._poll_account(rt)) for rt in self.runtimes]
+        tasks.append(asyncio.create_task(self._idle_watchdog()))
+
+        await self.stop_event.wait()
+        for t in tasks:
+            t.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="On-demand Telegram gateway for Meta Muse Gadget SDK (v3.0.3)")
+    parser.add_argument("--config", required=True, help="Path to JSON config file")
+    parser.add_argument("--verbose", "-v", action="store_true", help="Enable debug logging")
+    args = parser.parse_args()
+
+    logging.basicConfig(
+        level=logging.DEBUG if args.verbose else logging.INFO,
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    )
+
+    cfg = load_config(args.config)
+    gw = Gateway(cfg)
+
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        try:
+            loop.add_signal_handler(sig, gw.stop_event.set)
+        except NotImplementedError:
+            pass
+
+    try:
+        loop.run_until_complete(gw.run())
+    finally:
+        loop.close()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

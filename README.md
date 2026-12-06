@@ -1,19 +1,30 @@
-# Telegram Muse Bridge Plus (v2.1.0)
+# Telegram Muse Bridge Plus (v3.0.5)
 
-> **English** | [简体中文](README_ZH.md) | [Architecture & Ops Runbook](docs/ARCHITECTURE_AND_OPS.md)
+> **English** | [简体中文](README_ZH.md) | [Gadget On-Demand Gateway Deploy](gadget-gateway/DEPLOY.md) | [Architecture & Ops Runbook](docs/ARCHITECTURE_AND_OPS.md)
 
-**Production-grade Telegram remote control for your Meta Muse AI agent — zero webhook, no public server, `flock` + `fsync` durable state machine, 0-token multi-bot group routing, continuous typing & approval stall watchdog, hardened media pipeline, and tamper-proof approvals.**
+**Dual-mode Telegram remote control for Meta Muse AI agents — choose either zero-server In-VM polling (Mode 1) or 24/7 VPS On-Demand Wake-Up via the official Meta Muse Gadget SDK (Mode 2), sharing the same Markdown→HTML renderer, code-fence-aware splitter, 0-wake group ambient buffer, and Hindsight memory sync plugin.**
 
 [![CI](https://github.com/z1010223zero-pixel/telegram-muse-bridge/actions/workflows/ci.yml/badge.svg)](https://github.com/z1010223zero-pixel/telegram-muse-bridge/actions/workflows/ci.yml)
 ![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)
-![Python 3.9+](https://img.shields.io/badge/Python-3.9%2B-green.svg)
-![Zero Public Server](https://img.shields.io/badge/Deploy-No%20Public%20Server-orange.svg)
-
-> This repository shares a **complete, self-contained connector, hook poller, queue state machine, router, and companion toolkit** for bridging [Meta Muse](https://muse.ai) to Telegram. Create your own bot via `@BotFather`, store the token strictly in Muse's Secure Vault connector, and run everything inside Muse's workspace — no VPS, tunnel, or public HTTPS domain required.
+![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-green.svg)
 
 ---
 
-## One-Sentence Deploy in Meta Muse
+## Two Deployment Modes (Choose What Fits You)
+
+| Capability | **Mode 1: In-VM Bridge (v2.1.0)** | **Mode 2: Gadget On-Demand Gateway (v3.0.5)** |
+| :--- | :--- | :--- |
+| **Extra hardware / VPS** | **None** (runs inside Meta Muse VM) | Linux VPS (e.g. Oracle A1 / GCP) + one-time BLE pairing via [muse-gadget-sdk](https://github.com/facebookincubator/muse-gadget-sdk/tree/main/linux) |
+| **Overnight / idle responsiveness** | Limited by Muse cloud VM scale-to-zero | **True 24/7 instant wake-up** (Telegram gateway stays online; Muse wakes on demand) |
+| **Muse idle resource footprint** | Sleeps when VM idles | **Zero idle Muse connection** (`musegadget@<account>.service` auto-stops after idle timeout) |
+| **Multi-account hosting** | 1 VM per Muse account | **1 gateway manages all local bots** (`musegadget@*.service`) on each host |
+| **Shared rich features** | Markdown→HTML, code-fence split, 3-way `DROP/AMBIENT/WAKE` router, `hindsight_sync.py`, durable queue & approvals | Reuses `telegram_bot.py` Markdown→HTML & code-fence split, 0-wake group ambient buffer, `/status` `/sleep` `/new` `/main`, and `hooks.on_record_script` |
+
+---
+
+## Quick Start
+
+### Mode 1: One-Sentence Deploy in Meta Muse (Zero VPS)
 
 Send this message directly to your Meta Muse:
 
@@ -21,31 +32,21 @@ Send this message directly to your Meta Muse:
 Help me connect Telegram using https://github.com/z1010223zero-pixel/telegram-muse-bridge — follow AGENTS.md.
 ```
 
-Muse reads [`AGENTS.md`](AGENTS.md) and sets up the scripts, `0700`/`0600` permissions, hook, and config automatically; you only create your bot in `@BotFather` and paste the token into Muse's secure connector UI.
+### Mode 2: VPS On-Demand Gateway (`gadget-gateway/`, v3.0.5)
+
+1. Pair your Muse account(s) via [facebookincubator/muse-gadget-sdk](https://github.com/facebookincubator/muse-gadget-sdk/tree/main/linux) and disable 24/7 autostart (`sudo systemctl disable --now musegadget@<account>.service`).
+2. Copy `gadget-gateway/config.template.json` to `/etc/tg-muse-gateway/config.json` (`0600`), fill `allowed_user_ids`, each account's `bot_token`, `socket_path` (`/run/musegadget-<account>/musegadget.sock`), and `systemd_unit` (`musegadget@<account>.service`).
+3. Install `gadget-gateway/tg-muse-gateway.service.template` as `/etc/systemd/system/tg-muse-gateway.service` and start it. Full Chinese deployment & 4-step verification guide: [`gadget-gateway/DEPLOY.md`](gadget-gateway/DEPLOY.md).
 
 ---
 
-## Why Telegram Muse Bridge Plus vs. MCP / Webhook Approaches?
+## What's New in v3.0.5
 
-| Capability | **telegram-muse-bridge v2.1.0 (This Repo)** | Remote MCP Connectors | Traditional Webhook Bots |
-| :--- | :--- | :--- | :--- |
-| **Public HTTPS server / domain** | **Not required** (long-polling inside Muse) | Required | Required |
-| **Proactive instant replies (1–2s)** | **Yes** (`getUpdates --timeout 25` + `warm-wait` 1s pickup) | No (request-response only) | Yes |
-| **Idle & irrelevant group token cost** | **Zero** (3-way `DROP/AMBIENT/WAKE` router in Python/Bash) | Zero | Low |
-| **Delivery durability** | **Unified state machine** (`PENDING → PROCESSING → DONE / RETRY → DEAD_LETTER`, `flock` + `fsync`, send `UNKNOWN` guard) | Best-effort | Custom |
-| **Multi-bot supergroups & Topics** | **Built-in** (`bot_id + chat_id + thread_id` isolation, 30-msg/24h ambient buffer, `reply_to_text` handoff) | Manual | Manual |
-| **Platform-approval UX** | **`stuck_watchdog.py`** posts a 0-token hint if Muse pauses on a host-app approval | Silent hang | Silent hang |
-
----
-
-## What's Inside v2.1.0
-
-- **Unified Durable Queue State Machine (`queue_store.py`)**: `RECEIVED → PENDING → PROCESSING → DONE`, exponential-backoff `RETRY`, automatic `DEAD_LETTER` (`dead_letter.jsonl`), deterministic `event_id`, `flock` + `os.fsync()`, and single-poller `.watch.lock` (eliminating Telegram 409 conflicts).
-- **Send Safety (`telegram_bot.py`)**: 24h multi-chunk idempotency ledger with `SENT / FAILED / UNKNOWN` states (timeouts record `UNKNOWN` to prevent blind double-sending), HTTP 429 `retry_after` backoff, Markdown → Telegram HTML with code-fence-aware splitting & plain-text fallback, `send-video-file`, `send-quote` (`<blockquote>`), and `is-group-admin`.
-- **Zero-Token 3-Way Router (`router.py`)**: Explicit `DROP / AMBIENT / WAKE` routing with Fail-Closed user & group allowlists, `unknown_senders.json` audit log, and `bot_id + chat_id + thread_id` isolated Ambient Buffer (default 30 messages / 24h window).
-- **Zero-Token Companions**: `typing_keeper.py` (4s continuous `typing...` with Forum Topic support), `stuck_watchdog.py` (180s stall / host-app approval reminder), `progress-draft.py` (editable `✓/▸/▢` checklist), and `👀` ack reactions.
-- **Hardened Media & Tamper-Proof Approvals**: `media-fetch.py` enforces pre-download `file_size` caps, strict MIME/extension allowlists, and path sanitization; `approval-store.py` enforces 30-minute expiry, strict actor authorization, and SHA-256 `payload_hash` binding with single-use `--consume`.
-- **Proactive Push, Latency Metrics & Ops**: `notify.py` (levels, quiet hours, `critical` bypass, media), `metrics.py` (P50/P95 end-to-end latency), `doctor.sh` (exit codes `0/1/2`), `prune-media.sh`, `release-batch.sh`, `HATCH_HOOK_DRY_RUN=1` dry-run mode, `bridge.stop` maintenance switch, per-session `transcript.md`, and optional `hooks.on_record_script` plugin hook.
+- **On-Demand Multi-Account Gadget Gateway (`gadget-gateway/tg_muse_ondemand_gateway.py`)**: Zero third-party pip dependencies (Python 3.10+ stdlib only). Polls Telegram 24/7 while keeping every `musegadget@<account>.service` stopped until an authorized message arrives; probes `{"op": "muse_name"}` over `/run/musegadget-<account>/musegadget.sock` (with automatic directory→`musegadget.sock` fallback), supports text & ≤2 MiB images, and auto-stops idle instances after `idle_timeout_sec` (default 600s).
+- **Direct Reuse of v2.1.0 Core Modules**: Automatically loads `markdown_to_telegram_html`, code-fence-aware `split_text`, and HTML parse-error fallback from `custom-connectors/custom.telegram-bot/bin/telegram_bot.py`; implements 0-wake group Ambient Buffering (max 30 msgs / 24h) and fires `hooks.on_record_script` (compatible with `telegram-bridge/plugins/hindsight_sync.py`).
+- **Zero-Wake Local Commands**: `/status` (awake/sleep state & idle countdown), `/sleep` (immediate disconnect), `/new` (fresh Side Chat `session_id`), `/main` (main Muse chat).
+- **File Inbox (v3.0.5)**: Telegram documents, audio, voice, video and animations are downloaded to `<inbox_dir>/<account>/` on the gateway host (20 MiB cap) and handed to Muse as an absolute path, so it can read them with the SDK's own `file.read` (64 KiB chunks) or process them with `system.run`. No public port, no third-party upload service. Files are pruned after `inbox_retention_sec` (24 h by default).
+- **Side-Chat Ledger (v3.0.5)**: `/sessions` lists previously created side chats, `/use <n>` switches back to one, `/rename <n> <name>` labels it. State is persisted in `state.json` so restarts keep your place. Note: only sessions created after this gateway took over are tracked — the Muse SDK exposes no API to enumerate older chats.
 
 ---
 
@@ -55,54 +56,31 @@ Muse reads [`AGENTS.md`](AGENTS.md) and sets up the scripts, `0700`/`0600` permi
 .
 ├── README.md                                  # English overview (this file)
 ├── README_ZH.md                               # 简体中文完整文档
-├── AGENTS.md                                  # One-sentence auto-deploy runbook for Meta Muse
+├── AGENTS.md                                  # One-sentence auto-deploy runbook for Meta Muse (Mode 1)
 ├── docs/ARCHITECTURE_AND_OPS.md               # Architecture, deployment, recovery & rollback runbook
-├── .github/workflows/ci.yml                   # Automated CI (28 unittest cases)
-├── custom-connectors/custom.telegram-bot/
-│   ├── CONNECTOR.md                           # Bot API helper docs
-│   ├── connector.yaml
-│   └── bin/telegram_bot.py                    # Bot API helper (HTML, code-fence split, UNKNOWN ledger, 429 retry, send-quote, is-group-admin)
-├── hooks/
-│   ├── telegram-bridge.template.sh            # Single-consumer poller (dry-run, bridge.stop, failure throttle, companions)
-│   ├── telegram-bridge.template.json          # Hook definition + responder prompt
-│   └── search-history.py                      # Keyword search across state & archives
-├── telegram-bridge/
-│   ├── config.template.json                   # Security, routing, companions, queue, notifications & hook config
-│   ├── plugins/hindsight_sync.py              # Optional post-record plugin for Hindsight memory sync
+├── gadget-gateway/                            # Mode 2 (v3.0.5): VPS On-Demand Gateway for Muse Gadget SDK
+│   ├── tg_muse_ondemand_gateway.py            # Multi-account 24/7 Telegram listener + on-demand wake/sleep
+│   ├── config.template.json                   # Clean template (musegadget@<account>.service + full .sock path)
+│   ├── tg-muse-gateway.service.template       # systemd unit template
+│   └── DEPLOY.md                              # Single/multi-host deployment & 4-step verification runbook
+├── custom-connectors/custom.telegram-bot/     # Shared Telegram Bot API helper (HTML, code-fence split, ledger)
+├── hooks/                                     # Mode 1: In-VM hook poller & history search
+├── telegram-bridge/                           # Mode 1: Queue state machine, router, companions & plugins
+│   ├── config.template.json
+│   ├── plugins/hindsight_sync.py              # Shared post-record Hindsight memory sync plugin
 │   └── bin/
-│       ├── queue_store.py                     # Unified state machine + flock + fsync + dead_letter.jsonl
-│       ├── router.py                          # 3-way DROP/AMBIENT/WAKE router + Fail-Closed allowlists
-│       ├── typing_keeper.py                   # Zero-token continuous typing keeper
-│       ├── stuck_watchdog.py                  # Zero-token stall / platform-approval hint observer
-│       ├── approval-store.py                  # 30m expiry + SHA-256 payload_hash tamper-proof approval store
-│       ├── media-fetch.py                     # Hardened inbound media fetcher (size + MIME + path sanitization)
-│       ├── record-state.py                    # Per-topic state, transcript.md, /activation & /new archive-reset
-│       ├── warm-wait.sh                       # 1s hot follow-up wait loop (clears warm.json on claim)
-│       ├── ack-batch.sh / release-batch.sh    # Queue DONE / instant RETRY helpers
-│       ├── notify.py                          # Proactive Telegram push CLI
-│       ├── metrics.py                         # End-to-end latency recorder & P50/P95 reporter
-│       ├── progress-draft.py                  # Editable progress checklist helper
-│       ├── doctor.sh / prune-media.sh / watchdog.sh
-└── tests/                                     # 28 automated tests covering all 5 phases + v2.1.0
+└── tests/                                     # 39 automated tests covering Mode 1 (v2.1.0) + Mode 2 (v3.0.5)
 ```
 
 ---
 
-## v2.1.0 Additions
-
-- **`/conclude` Topic Distillation**: Summarize a multi-bot group topic into `summary` + `carryover_summary` and optionally trigger `hooks.on_record_script` (e.g., sync to Hindsight).
-- **Risk-Tiered Approvals (`approval-store.py classify`)**: Returns `low`/`high` risk labels and `require_approval` recommendations with audit logging (never executes actions itself; workflows enforce Telegram inline approval + 30m TTL + SHA-256 `payload_hash` for high-risk actions).
-- **Zero-Credential Backup & Migration (`backup-restore.sh`)**: One-command `tar.gz` backup and incremental `--merge` restore for `state/`, `archive/`, `ambient/`, and `config.json` (never exports Vault Bot Tokens).
-
-## Verification & Rollback
+## Verification
 
 Run the full test suite locally (zero external dependencies):
 
 ```bash
 python3 -m unittest discover -s tests -v
 ```
-
-See [`docs/ARCHITECTURE_AND_OPS.md`](docs/ARCHITECTURE_AND_OPS.md) for safe upgrade backup steps, `HATCH_HOOK_DRY_RUN=1` verification, failure recovery (`dead_letter.jsonl`, `UNKNOWN` send ledger, `bridge.stop`), and the 30-second rollback procedure.
 
 ## License
 

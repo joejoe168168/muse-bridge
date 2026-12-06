@@ -1,0 +1,14 @@
+[Unit]
+Description=On-demand Multi-Account Telegram Gateway for Meta Muse Gadget SDK
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /opt/telegram-muse-bridge/gadget-gateway/tg_muse_ondemand_gateway.py --config /etc/tg-muse-gateway/config.json
+Restart=always
+RestartSec=5
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=multi-user.target

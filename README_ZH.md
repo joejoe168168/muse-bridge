@@ -1,13 +1,26 @@
-# Telegram Muse Bridge Plus (v2.1.0)
+# Telegram Muse Bridge Plus (v3.0.5)
 
-> [English](README.md) | **简体中文** | [架构、部署、故障恢复与回滚手册](docs/ARCHITECTURE_AND_OPS.md)
+> [English](README.md) | **简体中文** | [Mode 2 按需唤醒部署手册](gadget-gateway/DEPLOY.md) | [Mode 1 架构与运维手册](docs/ARCHITECTURE_AND_OPS.md)
 
-**稳定、低 Token 消耗、支持多媒体与多 Bot 群聊的 Meta Muse ↔ Telegram 远程控制系统**——免公网服务器、免 Webhook、统一状态机 + 死信队列、三路零 Token 路由、持续 Typing 与审批卡死提醒、防篡改审批库。
+**双模式 Meta Muse ↔ Telegram 远程控制系统**——同一仓库同时支持 **Mode 1（Muse VM 内免服务器版）** 与 **Mode 2（VPS + 官方 Gadget SDK 多账号按需唤醒版）**，共享 Markdown→HTML 富文本渲染、代码块防劈断、群聊 0 唤醒上下文缓冲与 Hindsight 记忆同步插件。
 
 [![CI](https://github.com/z1010223zero-pixel/telegram-muse-bridge/actions/workflows/ci.yml/badge.svg)](https://github.com/z1010223zero-pixel/telegram-muse-bridge/actions/workflows/ci.yml)
 ![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)
+![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-green.svg)
 
-## 一句话让 Muse 自动部署
+## 两种部署模式对比
+
+| 特性 | **Mode 1：VM 内免服务器版（v2.1.0）** | **Mode 2：Gadget SDK 按需唤醒版（v3.0.5）** |
+| :--- | :--- | :--- |
+| **硬件/VPS 要求** | **零服务器**（直接跑在 Muse VM 内） | Linux VPS（单机或 A1+GCP 多机）+ 一次性蓝牙配对 [muse-gadget-sdk](https://github.com/facebookincubator/muse-gadget-sdk/tree/main/linux) |
+| **24 小时随叫随到** | 受限于 Muse 云端 VM 空闲自动休眠 | **真正 24 小时秒级唤醒**（网关常驻监听 Telegram，有消息才拉起 Muse） |
+| **Muse 平时是否挂机** | VM 空闲时休眠 | **零常驻连接**（`musegadget@<account>.service` 空闲默认 10 分钟自动停止断开） |
+| **多账号托管** | 一账号一 VM | **每台 VPS 仅跑 1 个网关进程**统一托管本机所有 Bot |
+| **共享核心能力** | 状态机队列、三路零 Token 路由、审批防篡改、多媒体加固、`/conclude`、备份迁移 | 自动复用 `telegram_bot.py` 的 HTML 渲染与代码块分段、群聊 0 唤醒 Ambient Buffer、`/status` `/sleep` `/new` `/main` 与 `hindsight_sync.py` |
+
+## 快速开始
+
+### Mode 1：一句话让 Muse 自动部署（零服务器）
 
 把下面这句话直接发给你的 Meta Muse：
 
@@ -15,20 +28,35 @@
 帮我用 https://github.com/z1010223zero-pixel/telegram-muse-bridge 把 Telegram 接入你，按仓库根目录的 AGENTS.md 自动完成部署。
 ```
 
-Muse 会自动读取 [`AGENTS.md`](AGENTS.md) 完成脚本安装、权限配置与自检；你只需在 `@BotFather` 创建 Bot 并将 Token 填入 Muse 安全连接器卡片。
+### Mode 2：VPS 多账号按需唤醒网关（v3.0.5）
 
-## v2.1.0 核心特性
+详细单机/多机（如 A1 + GCP）部署步骤、真实 socket 路径检查与 4 步验收清单见 [`gadget-gateway/DEPLOY.md`](gadget-gateway/DEPLOY.md)。
 
-- **统一可靠状态机（`queue_store.py`）**：`RECEIVED → PENDING → PROCESSING → DONE`，失败自动指数退避 `RETRY`，超限转入 `dead_letter.jsonl` 留存排查；全链路 `flock` + `os.fsync()` + 唯一 `event_id` + `.watch.lock` 单消费者防 409 冲突。
-- **发送防重复与 `UNKNOWN` 态（`telegram_bot.py`）**：24 小时多段幂等账本区分 `SENT / FAILED / UNKNOWN`（超时记为 `UNKNOWN` 拒绝盲目重发）；支持 HTTP 429 自动退避、Markdown→HTML 与代码块感知防劈断、`send-video-file`、`send-quote`（`<blockquote>`）和 `is-group-admin`。
-- **零 Token 三路路由（`router.py`）**：显式 `DROP / AMBIENT / WAKE` 路由，默认开启 Fail-Closed 用户与群白名单（未授权记入 `unknown_senders.json`），按 `bot_id + chat_id + thread_id` 隔离 Ambient Buffer（默认 30 条 / 24h 时间窗），100 条无关群消息 0 唤醒。
-- **零 Token 体验伴侣**：`typing_keeper.py`（4 秒持续 `typing...`，支持 Forum Topic）、`stuck_watchdog.py`（超 180 秒自动发一条幂等提醒，解决卡在 Muse 客户端系统审批弹窗的干等痛点）与 `progress-draft.py` 可编辑进度卡。
-- **多媒体安全加固与防篡改审批库**：`media-fetch.py` 下载前校验 `file_size`、严格 MIME/扩展名白名单与路径消毒；`approval-store.py` 实现 30 分钟强过期、严格鉴权与 SHA-256 `payload_hash` 参数防篡改绑定。
-- **主动推送、延迟监控与运维闭环**：`notify.py` 主动推送（分级、静默时段、`critical` 穿透）、`metrics.py` P50/P95 延迟统计、`doctor.sh` 一键体检、`prune-media.sh`、`HATCH_HOOK_DRY_RUN=1` 只读干跑、`bridge.stop` 维护开关、`transcript.md` 隔离记录与 `hooks.on_record_script` 可选插件（内置 `hindsight_sync.py`）。
+- 网关脚本：`gadget-gateway/tg_muse_ondemand_gateway.py`（纯 Python 标准库，零 `pip` 依赖）
+- 配置模板：`gadget-gateway/config.template.json`（默认适配 `musegadget@<account>.service` 与 `/run/musegadget-<account>/musegadget.sock`）
+- 服务模板：`gadget-gateway/tg-muse-gateway.service.template`
 
-- **v2.1.0 增强**：新增 `/conclude` 话题结论沉淀（自动写入 `carryover_summary` 并触发可选同步插件）、`approval-store.py classify` 高低危风险分级与审计留痕（仅返回 `low`/`high` 风险标签与审批建议、本身不自动执行，高危动作由工作流强制走按钮审批）及 `backup-restore.sh` 零凭证增量备份迁移脚本。
+## v3.0.5 侧会话闭环
 
-完整架构、部署备份、28 项自动化测试、故障恢复与一键回滚步骤请查看 [`docs/ARCHITECTURE_AND_OPS.md`](docs/ARCHITECTURE_AND_OPS.md)。
+| 命令 | 作用 |
+| :--- | :--- |
+| `/sessions`（`/chats` `/list`） | 列出本机账本中的侧会话，标出当前所在 |
+| `/use <序号>`（`/switch`） | 切回指定侧会话，`0` = 主对话 |
+| `/rename <序号> <名称>` | 给侧会话命名 |
+
+会话记录持久化在 `state.json` 的 `sessions` 段，网关重启后自动恢复。受 Muse SDK 限制（无枚举会话接口），该列表只包含本网关接管后的会话，Muse App 里的老旁聊无法列出。
+
+## v3.0.5 文件投递
+
+Telegram 发来的 `document` / `audio` / `voice` / `video` 等会下载到网关所在机器（每账号一个子目录，单文件上限 20 MiB），网关再把绝对路径作为文字发给 Muse，由它用官方设备命令 `file.read`（64 KiB 分片续读）或 `system.run`（本机 bash）自行读取。不开公网端口、不用第三方图床，文件 24 小时后自动清理。
+
+## 自动化测试
+
+```bash
+python3 -m unittest discover -s tests -v
+```
+
+完整包含 Mode 1（v2.1.0）与 Mode 2（v3.0.5）共 39 项自动化测试，零外部依赖。
 
 ## License
 
