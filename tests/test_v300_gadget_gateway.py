@@ -41,7 +41,8 @@ class TestV300GadgetGateway(unittest.TestCase):
         self.assertTrue(all(a.systemd_unit.startswith("musegadget@") for a in cfg.accounts))
         self.assertTrue(all(a.socket_path.endswith("/musegadget.sock") for a in cfg.accounts))
         self.assertTrue(all(a.wake_timeout_sec == 600 for a in cfg.accounts))
-        self.assertTrue(all(a.use_side_chat is False for a in cfg.accounts))
+        # Side chats are the default: allowed users don't share the main conversation.
+        self.assertTrue(all(a.use_side_chat is True for a in cfg.accounts))
 
         with tempfile.TemporaryDirectory() as td:
             bad = Path(td) / "bad.json"
@@ -137,7 +138,8 @@ class TestV300GadgetGateway(unittest.TestCase):
                     )
                     gcfg = self.gw.GatewayConfig(
                         allowed_user_ids={1001},
-                        allowed_chat_ids=set(),
+                        # Groups need their own grant on top of an allowed sender.
+                        allowed_chat_ids={-1001},
                         accounts=[acc],
                         state_file=str(Path(td) / "state.json"),
                         turn_db=str(Path(td) / "turns.sqlite3"),
@@ -170,6 +172,13 @@ class TestV300GadgetGateway(unittest.TestCase):
                     # 1. Unauthorized message -> DROP (no wake)
                     await gw_inst._process_message(
                         rt, {"message_id": 1, "from": {"id": 9999}, "chat": {"id": -1001, "type": "supergroup"}, "text": "@demo_muse_bot hi"}
+                    )
+                    self.assertEqual(gadget.received(), [])
+                    self.assertFalse(marker.exists())
+
+                    # 1b. Allowed user in a group that is not allowed -> DROP (no wake)
+                    await gw_inst._process_message(
+                        rt, {"message_id": 10, "from": {"id": 1001}, "chat": {"id": -1002, "type": "supergroup"}, "text": "@demo_muse_bot hi"}
                     )
                     self.assertEqual(gadget.received(), [])
                     self.assertFalse(marker.exists())
@@ -306,7 +315,7 @@ class TestV304FileInbox(unittest.TestCase):
             self.assertIn("看看这个", prompt)
             self.assertIn("5 B", prompt)
 
-    def test_save_attachment_writes_muse_readable_file(self):
+    def test_save_attachment_writes_private_file(self):
         payload = b"col1,col2\n1,2\n"
 
         class FakeTG:
@@ -335,7 +344,8 @@ class TestV304FileInbox(unittest.TestCase):
             self.assertEqual(path.read_bytes(), payload)
             self.assertEqual(path.parent.name, "acct1")
             self.assertNotIn("..", path.name)
-            self.assertEqual(oct(path.stat().st_mode & 0o777), "0o644")
+            # Without an inbox_group the file is private to the gateway user.
+            self.assertEqual(oct(path.stat().st_mode & 0o777), "0o600")
 
     def test_save_attachment_rejects_oversize_without_download(self):
         class FakeTG:

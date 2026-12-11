@@ -15,7 +15,7 @@ import tempfile
 import time
 from unittest.mock import patch
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import muse_delivery as ledger
 from muse_delivery import SubscriptionHub, TaskStore, TurnView, send_without_wait
