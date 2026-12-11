@@ -4,7 +4,7 @@
 
 **双模式 Meta Muse ↔ Telegram 远程控制系统**——同一仓库同时支持 **Mode 1（Muse VM 内免服务器版）** 与 **Mode 2（VPS + 官方 Gadget SDK 多账号按需唤醒版）**，共享 Markdown→HTML 富文本渲染、代码块防劈断、群聊 0 唤醒上下文缓冲与 Hindsight 记忆同步插件。
 
-[![CI](https://github.com/z1010223zero-pixel/telegram-muse-bridge/actions/workflows/ci.yml/badge.svg)](https://github.com/z1010223zero-pixel/telegram-muse-bridge/actions/workflows/ci.yml)
+[![CI](https://github.com/joejoe168168/muse-bridge/actions/workflows/ci.yml/badge.svg)](https://github.com/joejoe168168/muse-bridge/actions/workflows/ci.yml)
 ![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)
 ![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-green.svg)
 
@@ -25,7 +25,7 @@
 把下面这句话直接发给你的 Meta Muse：
 
 ```text
-帮我用 https://github.com/z1010223zero-pixel/telegram-muse-bridge 把 Telegram 接入你，按仓库根目录的 AGENTS.md 自动完成部署。
+帮我用 https://github.com/joejoe168168/muse-bridge 把 Telegram 接入你，按仓库根目录的 AGENTS.md 自动完成部署。
 ```
 
 ### Mode 2：VPS 多账号按需唤醒网关（v3.0.5）

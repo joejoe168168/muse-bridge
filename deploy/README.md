@@ -38,8 +38,8 @@ starts a gadget when its bot gets a message and stops it after
 ## 1. Install on the server
 
 ```sh
-git clone https://github.com/z1010223zero-pixel/telegram-muse-bridge
-cd telegram-muse-bridge
+git clone https://github.com/joejoe168168/muse-bridge
+cd muse-bridge
 sudo deploy/install.sh --owner-id 123456789      # your numeric Telegram ID
 ```
 
@@ -206,7 +206,7 @@ Also remove the device in that account's Muse app, and revoke the bot token in
 ## Updating
 
 ```sh
-cd telegram-muse-bridge && git pull
+cd muse-bridge && git pull
 sudo deploy/install.sh            # keeps config.json, pairings and inboxes
 sudo systemctl restart tg-muse-gateway
 ```

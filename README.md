@@ -1,103 +1,130 @@
-# Telegram Muse Bridge Plus (v3.1.2)
+# Muse Bridge
 
-> **English** | [简体中文](README_ZH.md) | [Gadget On-Demand Gateway Deploy](gadget-gateway/DEPLOY.md) | [Architecture & Ops Runbook](docs/ARCHITECTURE_AND_OPS.md)
+**Talk to your Meta Muse AI accounts from Telegram.** Each Muse account gets its own Telegram bot. The bot answers only the people you allow, and Muse wakes up only when someone writes to it.
 
-**Dual-mode Telegram remote control for Meta Muse AI agents — choose either zero-server In-VM polling (Mode 1) or 24/7 VPS On-Demand Wake-Up via the official Meta Muse Gadget SDK (Mode 2), sharing the same Markdown→HTML renderer, code-fence-aware splitter, 0-wake group ambient buffer, and Hindsight memory sync plugin.**
-
-[![CI](https://github.com/z1010223zero-pixel/telegram-muse-bridge/actions/workflows/ci.yml/badge.svg)](https://github.com/z1010223zero-pixel/telegram-muse-bridge/actions/workflows/ci.yml)
+[![CI](https://github.com/joejoe168168/muse-bridge/actions/workflows/ci.yml/badge.svg)](https://github.com/joejoe168168/muse-bridge/actions/workflows/ci.yml)
 ![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)
 ![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-green.svg)
 
----
+```
+ Telegram                    your Linux server                          Meta Muse
+┌──────────────────┐        ┌────────────────────────────────────┐
+│ @alpha_muse_bot  │──┐     │ tg-muse-gateway   (one process)    │    ┌─────────────┐
+│ @beta_muse_bot   │──┼────▶│  • checks who is writing           │───▶│ musegadget  │──▶ Muse account A
+│ @gamma_muse_bot  │──┘     │  • wakes that account's gadget     │    │ @alpha      │
+└──────────────────┘        │  • streams the answer back         │    └─────────────┘
+       ▲                    │  • puts the gadget to sleep again  │    ┌─────────────┐
+       └────────────────────│                                    │───▶│ @beta, ...  │──▶ Muse account B, C
+            replies         └────────────────────────────────────┘    └─────────────┘
+```
 
-## Two Deployment Modes (Choose What Fits You)
+> **Status.** All automated tests pass, and a full scripted install passes 47
+> checks in a systemd container. It has **not yet been run against a live Muse
+> account** or a real Bluetooth pairing. Expect rough edges on a first real
+> install, and please open an issue if you hit one.
 
-| Capability | **Mode 1: In-VM Bridge (v2.1.0)** | **Mode 2: Gadget On-Demand Gateway (v3.1.2)** |
-| :--- | :--- | :--- |
-| **Extra hardware / VPS** | **None** (runs inside Meta Muse VM) | Linux VPS (e.g. Oracle A1 / GCP) + one-time BLE pairing via [muse-gadget-sdk](https://github.com/facebookincubator/muse-gadget-sdk/tree/main/linux) |
-| **Overnight / idle responsiveness** | Limited by Muse cloud VM scale-to-zero | **True 24/7 instant wake-up** (Telegram gateway stays online; Muse wakes on demand) |
-| **Muse idle resource footprint** | Sleeps when VM idles | **Zero idle Muse connection** (`musegadget@<account>.service` auto-stops after idle timeout) |
-| **Multi-account hosting** | 1 VM per Muse account | **1 gateway manages all local bots** (`musegadget@*.service`) on each host |
-| **Shared rich features** | Markdown→HTML, code-fence split, 3-way `DROP/AMBIENT/WAKE` router, `hindsight_sync.py`, durable queue & approvals | Reuses `telegram_bot.py` Markdown→HTML & code-fence split, 0-wake group ambient buffer, `/status` `/sleep` `/new` `/main`, and `hooks.on_record_script` |
+## Why
 
----
+- **One bot per Muse account, many accounts per server.** Ten or more accounts run from one small Linux box, with one gateway process.
+- **Only the people you allow.** Each bot answers numeric Telegram user IDs you list for it, yours plus anyone you add for that bot. Everyone else gets no reply at all; their ID is logged so you can allow them later.
+- **Muse can chat but can't touch the server.** Each account's gadget refuses shell commands and file writes, and can read only the files sent to its own bot.
+- **Asleep until needed.** A gadget starts when its bot gets a message and stops again after 10 idle minutes (`idle_timeout_sec`).
+- **Long answers survive.** Replies arrive over a subscription, are saved in a SQLite ledger, and are re-sent after a restart. Each Telegram update is handled once.
 
-## Quick Start
+## Two ways to run it
 
-### Mode 1: One-Sentence Deploy in Meta Muse (Zero VPS)
+| | **Mode 2: on a server** (recommended) | **Mode 1: inside Muse** |
+|---|---|---|
+| Where it runs | Your Linux server, next to the gadgets | Inside each Muse account's own cloud computer |
+| Needs | A Linux server, a one-time Bluetooth pairing per account | Nothing extra |
+| Always reachable | Yes: the gateway stays online and wakes Muse on demand | Only while Muse's cloud computer is awake |
+| Several accounts | One gateway for all of them | Set up once per account |
+| Code | `gadget-gateway/`, `deploy/` | `telegram-bridge/`, `hooks/`, `custom-connectors/`, `AGENTS.md` |
 
-Send this message directly to your Meta Muse:
+## Quick start
+
+### Mode 2: many Muse accounts on one server
+
+You need a Linux server with systemd (Ubuntu 24.04 or Debian 12), a Linux machine with Bluetooth for pairing (a laptop or a Raspberry Pi), the Muse app on your phone, and a bot from [@BotFather](https://t.me/BotFather) for each account.
+
+```sh
+git clone https://github.com/joejoe168168/muse-bridge
+cd muse-bridge
+sudo deploy/install.sh --owner-id 123456789          # your numeric Telegram ID
+# pair each Muse account on the Bluetooth machine, copy its archive over, then:
+sudo deploy/add-account.sh alpha --pairing ~/alpha.tar
+sudo systemctl enable --now tg-muse-gateway
+```
+
+Both scripts take `--dry-run` to show every step first. The full guide, including pairing, choosing who each bot answers, upgrades and troubleshooting, is **[deploy/README.md](deploy/README.md)**.
+
+### Mode 1: inside Muse, no server
+
+Send this to your Muse:
 
 ```text
-Help me connect Telegram using https://github.com/z1010223zero-pixel/telegram-muse-bridge — follow AGENTS.md.
+Help me connect Telegram using https://github.com/joejoe168168/muse-bridge — follow AGENTS.md.
 ```
 
-### Mode 2: VPS On-Demand Gateway (`gadget-gateway/`, v3.1.2)
+Muse sets itself up from [AGENTS.md](AGENTS.md) and asks you only for the steps a person must do, such as creating the bot.
 
-1. Pair your Muse account(s) via [facebookincubator/muse-gadget-sdk](https://github.com/facebookincubator/muse-gadget-sdk/tree/main/linux) and disable 24/7 autostart (`sudo systemctl disable --now musegadget@<account>.service`).
-2. Copy `gadget-gateway/config.template.json` to `/etc/tg-muse-gateway/config.json` (`0600`), fill `allowed_user_ids`, each account's `bot_token`, `socket_path` (`/run/musegadget-<account>/musegadget.sock`), and `systemd_unit` (`musegadget@<account>.service`).
-3. Install `gadget-gateway/tg-muse-gateway.service.template` as `/etc/systemd/system/tg-muse-gateway.service` and start it. Full Chinese deployment & 4-step verification guide: [`gadget-gateway/DEPLOY.md`](gadget-gateway/DEPLOY.md).
+## Using a bot
 
-### Mode 2, hardened: many Muse accounts on one server (`deploy/`)
+Send it text, photos or files. A 👀 reaction means the message arrived, a status line shows progress on long tasks, and 👌 marks the first answer.
 
-One bot per Muse account, each answering only the Telegram IDs you allow, with chat-only gadgets that can't run commands on the server. Scripted install (`deploy/install.sh`, `deploy/add-account.sh`), a non-root gateway, sandboxed `musegadget@.service` instances, and a step-by-step guide including Bluetooth pairing for a server without Bluetooth: [`deploy/README.md`](deploy/README.md).
+| Command | What it does |
+|---|---|
+| `/status` | Whether the account is awake, and when it will sleep |
+| `/new` | Start a side chat, separate from the main Muse conversation |
+| `/sessions`, `/use <n>`, `/rename <n> <name>` | List, switch to and name side chats |
+| `/main` | Go back to the main conversation |
+| `/sleep` | Put the account to sleep now |
 
----
+**Files** up to 20 MiB are saved in that bot's private inbox on the server, and Muse reads them from there. **In groups** a bot answers only when mentioned or replied to; other messages are kept briefly as context, without waking Muse. **Approval buttons** that Muse sends work for allowed users only, and only the first tap on a card counts.
 
-## What's New in v3.1.2
+## Security model
 
-- **Acknowledgement-based reply channel (v3.1.0)**: the gateway no longer blocks on `send_and_wait`. Sending only waits for the Muse ACK, replies arrive over a long-lived `subscribe_chat` stream owned by the gateway, so the SDK's 300/600 second deadline no longer truncates long answers.
-- **SQLite turn ledger + restart recovery (v3.1.0+)**: four tables (`turns`, `turn_events`, `delivered_messages`, `subscription_gaps`) record every turn. After a `kill -9`, `submitted` turns are re-attached, undelivered bodies are re-sent, and delivered messages are de-duplicated by Muse message id.
-- **At-least-once inbound (v3.1.2)**: the Telegram offset is persisted only after a turn is durably created. A crash mid-handling now causes redelivery, and `turn_by_user_msg()` prevents the same update from being executed twice. A crash between `create_turn()` and the Muse ACK cannot be retried safely (Muse has no idempotency key), so the gateway tells the user to resend instead of silently dropping it.
-- **Recovery gate (v3.1.2)**: a turn restored after a restart is not allowed to settle while its subscription is still down (`_resume_pending`), and a live turn gets a 30 s grace on disconnect. Without this, a resumed turn was declared "finished, no text" within seconds.
-- **Failure-injection harness (`gadget-gateway/tests/inject_faults.py`)**: runs the real gateway against a fake Bot API and a fake musegadget socket to reproduce the five failure modes (crash before commit, send failure, 60 s subscription outage, ACK-only, terminal-then-late-body).
+| Boundary | How it's enforced |
+|---|---|
+| Who a bot answers | Per-bot allowlists of numeric IDs. The gateway refuses to start if any bot would answer nobody, if an ID isn't a number, or if two accounts share a bot. |
+| Strangers | No reply, ever. Logged at most once per 10 minutes per person, newest 100 kept, in a private file. |
+| Muse vs. the server | Each gadget runs a chat-only policy (`deploy/chatonly_gadget.py`): only health checks and reading files inside its own inbox. Its systemd sandbox hides `/data`, the gateway's config and state, and other accounts' inboxes. |
+| The gateway | Runs as an unprivileged user with no capabilities. polkit lets it only start, stop and restart `musegadget@NAME` units. |
+| Secrets | Bot tokens are read from stdin, never printed or passed as arguments. Pairing files and SDK tokens are root-only `0600`. |
 
-## What's New in v3.0.5
+## Tests
 
-- **On-Demand Multi-Account Gadget Gateway (`gadget-gateway/tg_muse_ondemand_gateway.py`)**: Zero third-party pip dependencies (Python 3.10+ stdlib only). Polls Telegram 24/7 while keeping every `musegadget@<account>.service` stopped until an authorized message arrives; probes `{"op": "muse_name"}` over `/run/musegadget-<account>/musegadget.sock` (with automatic directory→`musegadget.sock` fallback), supports text & ≤2 MiB images, and auto-stops idle instances after `idle_timeout_sec` (default 600s).
-- **Direct Reuse of v2.1.0 Core Modules**: Automatically loads `markdown_to_telegram_html`, code-fence-aware `split_text`, and HTML parse-error fallback from `custom-connectors/custom.telegram-bot/bin/telegram_bot.py`; implements 0-wake group Ambient Buffering (max 30 msgs / 24h) and fires `hooks.on_record_script` (compatible with `telegram-bridge/plugins/hindsight_sync.py`).
-- **Zero-Wake Local Commands**: `/status` (awake/sleep state & idle countdown), `/sleep` (immediate disconnect), `/new` (fresh Side Chat `session_id`), `/main` (main Muse chat).
-- **File Inbox (v3.0.5)**: Telegram documents, audio, voice, video and animations are downloaded to `<inbox_dir>/<account>/` on the gateway host (20 MiB cap) and handed to Muse as an absolute path, so it can read them with the SDK's own `file.read` (64 KiB chunks) or process them with `system.run`. No public port, no third-party upload service. Files are pruned after `inbox_retention_sec` (24 h by default).
-- **Side-Chat Ledger (v3.0.5)**: `/sessions` lists previously created side chats, `/use <n>` switches back to one, `/rename <n> <name>` labels it. State is persisted in `state.json` so restarts keep your place. Note: only sessions created after this gateway took over are tracked — the Muse SDK exposes no API to enumerate older chats.
+```sh
+export TMPDIR=/tmp/short                                      # socket paths must stay short
+python3 -m unittest discover -s tests                         # Mode 1 and shared code
+(cd gadget-gateway && python3 -m unittest discover -s tests)  # gateway, incl. a 3-bot end-to-end run
+python3 -m unittest discover -s deploy/tests                  # deploy (5 tests need the pinned SDK)
+deploy/tests/container/run.sh                                 # full install in Docker, ~1 minute
+```
 
----
+CI runs all suites on Python 3.10 and 3.12, the deploy tests against Meta's SDK at a pinned commit, `shellcheck`, and `systemd-analyze verify`.
 
-## Repository Layout
+## Repository layout
 
 ```text
-.
-├── README.md                                  # English overview (this file)
-├── README_ZH.md                               # 简体中文完整文档
-├── AGENTS.md                                  # One-sentence auto-deploy runbook for Meta Muse (Mode 1)
-├── docs/ARCHITECTURE_AND_OPS.md               # Architecture, deployment, recovery & rollback runbook
-├── gadget-gateway/                            # Mode 2 (v3.0.5): VPS On-Demand Gateway for Muse Gadget SDK
-│   ├── tg_muse_ondemand_gateway.py            # Multi-account 24/7 Telegram listener + on-demand wake/sleep
-│   ├── muse_delivery.py                       # Long-lived chat subscription, TurnView, SQLite turn ledger
-│   ├── muse_turn_driver.py                    # Single-turn orchestration: submit → run → deliver → tail
-│   ├── tests/                                 # State-machine, socket and fault-injection suites
-│   ├── ARCHITECTURE.md                        # v3.1 reply channel, state machine and recovery matrix
-│   ├── config.template.json                   # Clean template (musegadget@<account>.service + full .sock path)
-│   ├── tg-muse-gateway.service.template       # systemd unit template
-│   └── DEPLOY.md                              # Single/multi-host deployment & 4-step verification runbook
-├── custom-connectors/custom.telegram-bot/     # Shared Telegram Bot API helper (HTML, code-fence split, ledger)
-├── hooks/                                     # Mode 1: In-VM hook poller & history search
-├── telegram-bridge/                           # Mode 1: Queue state machine, router, companions & plugins
-│   ├── config.template.json
-│   ├── plugins/hindsight_sync.py              # Shared post-record Hindsight memory sync plugin
-│   └── bin/
-└── tests/                                     # 39 automated tests covering Mode 1 (v2.1.0) + Mode 2 (v3.0.5)
+gadget-gateway/        Mode 2 gateway: Telegram pollers, wake/sleep, reply streaming, SQLite ledger
+deploy/                Hardened many-account install: scripts, systemd units, polkit rule, chat-only gadget
+telegram-bridge/       Mode 1: queue, router, approvals and helpers that run inside Muse
+hooks/                 Mode 1: the poll hook and history search
+custom-connectors/     Telegram Bot API helper shared by both modes (Markdown→HTML, long-message splitting)
+custom-skills/         Mode 1 skill guide for Muse
+docs/                  Architecture and operations runbook (Chinese)
+tests/                 Mode 1 and shared tests
 ```
 
----
+More detail: [gadget-gateway/ARCHITECTURE.md](gadget-gateway/ARCHITECTURE.md) explains the reply channel and recovery, and [CLAUDE.md](CLAUDE.md) briefs coding agents on the invariants. The earlier upstream READMEs are kept as [README_EN.md](README_EN.md) and [README_ZH.md](README_ZH.md) (简体中文).
 
-## Verification
+## Credits
 
-Run the full test suite locally (zero external dependencies):
+Built on [z1010223zero-pixel/telegram-muse-bridge](https://github.com/z1010223zero-pixel/telegram-muse-bridge), which created both modes. This repository adds the many-account server setup, per-bot allowlists and the chat-only gadget sandbox, plus fixes from a full security and reliability review. The gadgets are Meta's [muse-gadget-sdk](https://github.com/facebookincubator/muse-gadget-sdk).
 
-```bash
-python3 -m unittest discover -s tests -v
-```
+Not affiliated with Meta. Using the Gadget SDK means accepting Meta's [Gadget SDK Terms](https://gadgets.muse.ai/settings/sdk-tokens).
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+MIT, see [LICENSE](LICENSE).

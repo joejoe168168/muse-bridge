@@ -1,6 +1,6 @@
 # AGENTS.md — Automated Deployment Guide for Meta Muse
 
-> **For Meta Muse Agents**: When the user asks you to connect Telegram using this repository (e.g. *"Set up Telegram using https://github.com/z1010223zero-pixel/telegram-muse-bridge"*), follow these steps in order. Ask the user ONLY for the pieces that require human action (creating the bot with `@BotFather` and entering the Bot Token into the secure connector UI).
+> **For Meta Muse Agents**: When the user asks you to connect Telegram using this repository (e.g. *"Set up Telegram using https://github.com/joejoe168168/muse-bridge"*), follow these steps in order. Ask the user ONLY for the pieces that require human action (creating the bot with `@BotFather` and entering the Bot Token into the secure connector UI).
 
 ## Hard Security Rules
 1. **NEVER** ask the user to paste their Telegram Bot Token into chat, scripts, config files, skills, or logs. The token MUST only be stored in the `custom.telegram-bot` dynamic credential connector.

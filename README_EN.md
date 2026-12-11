@@ -4,7 +4,7 @@
 
 **Production-grade Telegram remote control for your Meta Muse AI agent — zero webhook, no public server, `flock` + `fsync` durable state machine, 0-token multi-bot group routing, continuous typing & approval stall watchdog, hardened media pipeline, and tamper-proof approvals.**
 
-[![CI](https://github.com/z1010223zero-pixel/telegram-muse-bridge/actions/workflows/ci.yml/badge.svg)](https://github.com/z1010223zero-pixel/telegram-muse-bridge/actions/workflows/ci.yml)
+[![CI](https://github.com/joejoe168168/muse-bridge/actions/workflows/ci.yml/badge.svg)](https://github.com/joejoe168168/muse-bridge/actions/workflows/ci.yml)
 ![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)
 ![Python 3.9+](https://img.shields.io/badge/Python-3.9%2B-green.svg)
 ![Zero Public Server](https://img.shields.io/badge/Deploy-No%20Public%20Server-orange.svg)
@@ -18,7 +18,7 @@
 Send this message directly to your Meta Muse:
 
 ```text
-Help me connect Telegram using https://github.com/z1010223zero-pixel/telegram-muse-bridge — follow AGENTS.md.
+Help me connect Telegram using https://github.com/joejoe168168/muse-bridge — follow AGENTS.md.
 ```
 
 Muse reads [`AGENTS.md`](AGENTS.md) and sets up the scripts, `0700`/`0600` permissions, hook, and config automatically; you only create your bot in `@BotFather` and paste the token into Muse's secure connector UI.

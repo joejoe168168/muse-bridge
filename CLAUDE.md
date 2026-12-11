@@ -31,8 +31,11 @@ owner's setup:
 
 ## Status (2026-12-11)
 
-- **Commits:** 6 on top of upstream `22eb079`. **Not pushed, no GitHub fork,
-  no PR.** `origin` is upstream; a fork would be public.
+- **Published** as the public repo
+  [joejoe168168/muse-bridge](https://github.com/joejoe168168/muse-bridge):
+  branch `linux-multi-account` is its `main` (git remote `muse-bridge`).
+  `origin` is still upstream; never push there or open PRs upstream without
+  asking.
 - **Tests:** all automated suites pass, and the real install passes 47 checks
   in an Ubuntu 24.04 systemd container (`deploy/tests/container/run.sh`).
 - **Never exercised:** real Bluetooth pairing, a live Muse account, an install
