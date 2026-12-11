@@ -1,0 +1,54 @@
+# Telegram gateway: one bot per Muse account, on-demand chat-only gadgets.
+# Installed by deploy/install.sh. Config: /etc/tg-muse-gateway/config.json
+# (root:tg-muse 0640; it holds the bot tokens).
+
+[Unit]
+Description=Telegram gateway for chat-only Muse gadgets
+Documentation=file:///opt/tg-muse-gateway/deploy/README.md
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=tg-muse
+Group=tg-muse
+Environment=PYTHONUNBUFFERED=1
+# -E -s: ignore PYTHON* variables and user site-packages. The script's own
+# folder stays on sys.path for muse_delivery / muse_turn_driver.
+ExecStart=/usr/bin/python3 -E -s /opt/tg-muse-gateway/gadget-gateway/tg_muse_ondemand_gateway.py --config /etc/tg-muse-gateway/config.json
+StateDirectory=tg-muse-gateway
+StateDirectoryMode=0700
+ReadWritePaths=/var/lib/tg-muse-inbox
+Restart=always
+RestartSec=5
+UMask=0027
+
+# --- Sandbox ---------------------------------------------------------------
+# No capabilities: starting/stopping musegadget@*.service goes through polkit
+# (50-tg-muse-gateway.rules), and the gadget sockets are reached through
+# membership in each muse-NAME group.
+CapabilityBoundingSet=
+AmbientCapabilities=
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+InaccessiblePaths=-/data -/srv -/mnt -/media
+
+[Install]
+WantedBy=multi-user.target

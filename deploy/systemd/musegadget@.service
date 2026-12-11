@@ -1,0 +1,65 @@
+# Chat-only Muse gadget for one Telegram bot / Muse account (instance = account name).
+#
+# Installed by deploy/install.sh; one instance per account, added with
+# deploy/add-account.sh NAME. tg-muse-gateway starts and stops instances on
+# demand (see deploy/polkit/50-tg-muse-gateway.rules), so leave them disabled.
+#
+# The process runs as root only to keep the pairing secret and to drop to the
+# run-as account muse-NAME for file.read; chatonly_gadget.py refuses shell
+# commands and file writes, and the sandbox below hides the rest of the host.
+
+[Unit]
+Description=Chat-only Muse gadget for Telegram bot %i
+Documentation=https://github.com/facebookincubator/muse-gadget-sdk/tree/main/linux
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+Environment=PYTHONUNBUFFERED=1
+Environment=MUSEGADGET_STATE_DIR=/var/lib/musegadget-%i
+Environment=MUSEGADGET_SOCKET=/run/musegadget-%i/musegadget.sock
+Environment=MUSEGADGET_RUN_AS=muse-%i
+Environment=MUSE_CHATONLY_READ_ROOTS=/var/lib/tg-muse-inbox/%i
+# Optional HTTP(S) proxy for this host, as https_proxy=... / no_proxy=... lines.
+EnvironmentFile=-/etc/musegadget/proxy.env
+ExecStart=/opt/tg-muse-gateway/venv/bin/python -I /opt/tg-muse-gateway/deploy/chatonly_gadget.py
+StateDirectory=musegadget-%i
+StateDirectoryMode=0700
+RuntimeDirectory=musegadget-%i
+RuntimeDirectoryMode=0755
+Restart=always
+RestartSec=5
+# 78: the system trust store needs fixing; don't loop.
+RestartPreventExitStatus=78
+UMask=0077
+
+# --- Sandbox ---------------------------------------------------------------
+# Only what a chat bridge needs: its own state, its socket, network, and
+# read-only access to its own Telegram inbox. Other bots' inboxes, the
+# gateway's config (bot tokens) and /home, /root, /data are not visible.
+CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_CHOWN CAP_KILL
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+TemporaryFileSystem=/var/lib/tg-muse-inbox:ro
+BindReadOnlyPaths=-/var/lib/tg-muse-inbox/%i
+InaccessiblePaths=-/etc/tg-muse-gateway -/var/lib/tg-muse-gateway -/data -/srv -/mnt -/media
+
+[Install]
+WantedBy=multi-user.target

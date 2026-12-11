@@ -6,13 +6,42 @@ on:
   pull_request:
     branches: [ main ]
 
+env:
+  MUSE_GADGET_SDK_COMMIT: 83e5d88501520f8a19561782234369e4b00ef87e
+
 jobs:
   test:
     runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ["3.10", "3.12"]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
+          python-version: ${{ matrix.python-version }}
       - name: Run bridge test suite
         run: python3 -m unittest discover -s tests -v
+      - name: Run gadget-gateway test suite
+        working-directory: gadget-gateway
+        run: python3 -m unittest discover -s tests -v
+      - name: Install the pinned Muse Gadget SDK into a venv
+        run: |
+          git clone --quiet --filter=blob:none https://github.com/facebookincubator/muse-gadget-sdk "$RUNNER_TEMP/sdk"
+          git -C "$RUNNER_TEMP/sdk" -c advice.detachedHead=false checkout --quiet "$MUSE_GADGET_SDK_COMMIT"
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install --quiet --require-hashes -r "$RUNNER_TEMP/sdk/linux/src/musegadget/data/requirements.lock"
+          "$RUNNER_TEMP/venv/bin/pip" install --quiet cryptography
+          "$RUNNER_TEMP/venv/bin/pip" install --quiet --no-deps "$RUNNER_TEMP/sdk/linux"
+      - name: Run deploy tests (chat-only gadget against the real SDK, polkit rule, admin helper)
+        run: |
+          "$RUNNER_TEMP/venv/bin/python" -m unittest discover -s deploy/tests -v 2>&1 | tee "$RUNNER_TEMP/deploy-tests.log"
+          ! grep -q 'skipped' "$RUNNER_TEMP/deploy-tests.log"
+      - name: Lint deploy scripts
+        run: shellcheck deploy/*.sh
+      - name: Verify systemd units
+        run: |
+          problems=$(for unit in deploy/systemd/*.service; do
+                       systemd-analyze verify --man=no "$PWD/$unit" 2>&1
+                     done | grep -e 'musegadget@' -e 'tg-muse-gateway' | grep -v 'is not executable' || true)
+          if [ -n "$problems" ]; then echo "$problems"; exit 1; fi

@@ -38,6 +38,10 @@ Help me connect Telegram using https://github.com/z1010223zero-pixel/telegram-mu
 2. Copy `gadget-gateway/config.template.json` to `/etc/tg-muse-gateway/config.json` (`0600`), fill `allowed_user_ids`, each account's `bot_token`, `socket_path` (`/run/musegadget-<account>/musegadget.sock`), and `systemd_unit` (`musegadget@<account>.service`).
 3. Install `gadget-gateway/tg-muse-gateway.service.template` as `/etc/systemd/system/tg-muse-gateway.service` and start it. Full Chinese deployment & 4-step verification guide: [`gadget-gateway/DEPLOY.md`](gadget-gateway/DEPLOY.md).
 
+### Mode 2, hardened: many Muse accounts on one server (`deploy/`)
+
+One bot per Muse account, each answering only the Telegram IDs you allow, with chat-only gadgets that can't run commands on the server. Scripted install (`deploy/install.sh`, `deploy/add-account.sh`), a non-root gateway, sandboxed `musegadget@.service` instances, and a step-by-step guide including Bluetooth pairing for a server without Bluetooth: [`deploy/README.md`](deploy/README.md).
+
 ---
 
 ## What's New in v3.1.2

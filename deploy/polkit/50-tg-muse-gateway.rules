@@ -1,0 +1,15 @@
+// Let the tg-muse service account start/stop/restart chat-only Muse gadgets
+// (musegadget@NAME.service) and nothing else. Installed by deploy/install.sh
+// into /etc/polkit-1/rules.d/.
+polkit.addRule(function (action, subject) {
+    if (action.id !== "org.freedesktop.systemd1.manage-units" || subject.user !== "tg-muse") {
+        return polkit.Result.NOT_HANDLED;
+    }
+    var unit = action.lookup("unit");
+    var verb = action.lookup("verb");
+    if (typeof unit === "string" && /^musegadget@[a-z0-9][a-z0-9_-]{0,23}\.service$/.test(unit) &&
+        (verb === "start" || verb === "stop" || verb === "restart")) {
+        return polkit.Result.YES;
+    }
+    return polkit.Result.NOT_HANDLED;
+});
