@@ -2,7 +2,7 @@
 # watchdog.sh — Telegram bridge health check (ilink retrofit, 2026-11-17).
 # Usage: watchdog.sh
 # Prints one line and exits 0 when healthy, 1 when stale.
-#   OK:        last heartbeat <30 min ago.
+#   OK:        last successful poll <30 min ago (failed polls do not count).
 #   STALE:     no heartbeat file, or last heartbeat >=30 min ago.
 #   RECOVERED: previously STALE, heartbeat fresh again (state kept in
 #              watchdog-state.json next to the heartbeat).
@@ -17,7 +17,7 @@ STALE_SECS=1800
 now="$(date +%s)"
 last_ts=0
 if [[ -s "$HEARTBEAT" ]]; then
-  last_ts="$(jq -r '.ts // 0' "$HEARTBEAT" 2>/dev/null || echo 0)"
+  last_ts="$(jq -r '.last_ok_at // .ts // 0' "$HEARTBEAT" 2>/dev/null || echo 0)"
 fi
 age=$((now - last_ts))
 

@@ -8,7 +8,12 @@ matching the keyword (case-insensitive substring) against each file's
 summary and every recent_turns entry.
 
 Usage:
-    search-history.py <keyword> [--root <telegram-bridge dir>]
+    search-history.py <keyword> --chat-id <id> [--thread-id <tid>] [--root <dir>]
+    search-history.py <keyword> --all [--root <dir>]
+
+A question asked from Telegram searches only its own chat and topic
+(--chat-id/--thread-id), so a group never sees snippets of a private chat.
+--all searches every chat and is for the owner's main session only.
 
 Each hit is printed as one line:
     [chat <id> topic <thread_id|->] session <session_id> | <when> | <text>
@@ -77,7 +82,14 @@ def main():
     parser = argparse.ArgumentParser(description="Search Telegram bridge history")
     parser.add_argument("keyword")
     parser.add_argument("--root", default=DEFAULT_ROOT)
+    scope = parser.add_mutually_exclusive_group(required=True)
+    scope.add_argument("--chat-id", type=int, help="only this chat")
+    scope.add_argument("--all", action="store_true", help="every chat (owner's main session only)")
+    parser.add_argument("--thread-id", type=int, default=None,
+                        help="with --chat-id: only this forum topic (default: the chat's main thread)")
     args = parser.parse_args()
+    if args.thread_id is not None and args.chat_id is None:
+        parser.error("--thread-id needs --chat-id")
     root = os.path.expanduser(args.root)
 
     all_hits = []
@@ -88,6 +100,13 @@ def main():
         chat_dir = os.path.basename(os.path.dirname(path))
         chat = int(chat_dir) if chat_dir.lstrip("-").isdigit() else None
         all_hits += search_file(path, args.keyword, chat, None)
+    if not args.all:
+        all_hits = [
+            h for h in all_hits
+            if str(h[0]) == str(args.chat_id)
+            and (str(h[1]) if h[1] is not None else None)
+            == (str(args.thread_id) if args.thread_id is not None else None)
+        ]
 
     for chat, topic, session, when, text in all_hits:
         topic_s = topic if topic is not None else "-"

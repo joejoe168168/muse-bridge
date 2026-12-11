@@ -129,11 +129,16 @@ class TestQueueAndPollBridge(unittest.TestCase):
             self.assertEqual(len(data["recent_turns"]), 8)
             self.assertEqual(data["message_thread_id"], 77)
 
-            sh = subprocess.run(
-                ["python3", str(REPO / "hooks/search-history.py"), "repo 4", "--root", tmp],
-                capture_output=True, text=True, check=True,
-            )
-            self.assertIn("[chat -100123456 topic 77]", sh.stdout)
+            def search(*scope):
+                return subprocess.run(
+                    ["python3", str(REPO / "hooks/search-history.py"), "repo 4", "--root", tmp, *scope],
+                    capture_output=True, text=True, check=True,
+                ).stdout
+            self.assertIn("[chat -100123456 topic 77]", search("--chat-id", "-100123456", "--thread-id", "77"))
+            self.assertIn("[chat -100123456 topic 77]", search("--all"))
+            # Another chat, or the same group's main thread, must not see this topic's turns.
+            self.assertEqual(search("--chat-id", "555"), "")
+            self.assertEqual(search("--chat-id", "-100123456"), "")
 
     def test_warm_wait_clears_marker_on_claim(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -158,11 +163,13 @@ class TestQueueAndPollBridge(unittest.TestCase):
                 "bot_username": "muse_b_bot",
                 "features": {"ack_reactions": True, "activation_toggle": True},
                 "group_prefilter": {"require_mention_default": True, "ambient_buffer_enabled": True},
+                "security": {"allowed_group_ids": ["-100999"]},
             }))
 
             mock_helper = home / "workspace/custom-connectors/custom.telegram-bot/bin/telegram_bot.py"
-            mock_helper.write_text('#!/usr/bin/env python3\nimport os, sys\nif "get-updates" in sys.argv: print(open(os.environ["MOCK_UPDATES_FILE"]).read())\nelse: print(\'{"ok": true}\')\n')
+            mock_helper.write_text('#!/usr/bin/env python3\nimport os, sys\nopen(os.environ["MOCK_CALLS_FILE"], "a").write(" ".join(sys.argv[1:]) + "\\n")\nif "get-updates" in sys.argv: print(open(os.environ["MOCK_UPDATES_FILE"]).read())\nelse: print(\'{"ok": true}\')\n')
             os.chmod(mock_helper, 0o755)
+            calls_file = Path(tmp) / "calls.log"
 
             runtime = Path(tmp) / "runtime.sh"
             state_file = Path(tmp) / "hook_state.json"
@@ -180,7 +187,8 @@ class TestQueueAndPollBridge(unittest.TestCase):
                 uf.write_text(json.dumps({"ok": True, "result": updates}))
                 if wake_out.exists():
                     wake_out.unlink()
-                env = dict(os.environ, HOME=str(home), HATCH_HOOK_RUNTIME=str(runtime), MOCK_UPDATES_FILE=str(uf))
+                env = dict(os.environ, HOME=str(home), HATCH_HOOK_RUNTIME=str(runtime), MOCK_UPDATES_FILE=str(uf),
+                           MOCK_CALLS_FILE=str(calls_file))
                 p = subprocess.run(["bash", str(REPO / "hooks/telegram-bridge.template.sh")], env=env, capture_output=True, text=True)
                 self.assertEqual(p.returncode, 0, p.stderr)
 
@@ -214,6 +222,20 @@ class TestQueueAndPollBridge(unittest.TestCase):
             wp = json.loads(wake_out.read_text())
             self.assertEqual(wp["batches"][0]["messages"][0]["reply_to_text"], "Muse A summary")
             self.assertEqual(len(wp["batches"][0]["ambient_context"]), 1)
+
+            # 3) A stranger's button tap gets no receipt and wakes nothing; the owner's does.
+            def tap(update_id, cb_id, user):
+                return {"update_id": update_id, "callback_query": {
+                    "id": cb_id, "from": {"id": user}, "data": "approve:a1",
+                    "message": {"message_id": 200, "chat": {"id": 12345}}}}
+            calls_file.write_text("")
+            poll([tap(12, "cb-stranger", 777)])
+            self.assertFalse(wake_out.exists())
+            self.assertNotIn("cb-stranger", calls_file.read_text())
+            poll([tap(13, "cb-owner", 12345)])
+            self.assertIn("answer-callback --callback-query-id cb-owner", calls_file.read_text())
+            wp = json.loads(wake_out.read_text())
+            self.assertEqual([c["callback_id"] for c in wp["callbacks"]], ["cb-owner"])
 
     def test_progress_draft_render(self):
         spec = importlib.util.spec_from_file_location("pd", str(REPO / "telegram-bridge/bin/progress-draft.py"))

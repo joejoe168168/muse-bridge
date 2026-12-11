@@ -45,7 +45,7 @@ def _tar(path: Path, files: dict[str, bytes], prefix: str = "", symlink: str | N
 
 GOOD = {
     "identity.json": b'{"mac": "02:11:22:33:44:55"}',
-    "pairing.json": b'{"noise_host": "x", "sdk_token_hint": "mgst_AAAAAAA"}',
+    "pairing.json": b'{"noise_host": "x", "access_token": "fake-access", "refresh_token": "fake-refresh"}',
     "sdk_token": (SDK_TOKEN + "\n").encode(),
 }
 
@@ -91,13 +91,17 @@ class ImportPairingTest(unittest.TestCase):
         unpaired = dict(GOOD, **{"pairing.json": b"{}"})
         with self.assertRaisesRegex(adm.AdminError, "never paired"):
             adm.import_pairing(_tar(self.base / "u.tar", unpaired), self.state)
+        # What the reviewer's fixture looked like: the pinned SDK refuses it.
+        no_tokens = dict(GOOD, **{"pairing.json": b'{"noise_host": "x", "access_token": " "}'})
+        with self.assertRaisesRegex(adm.AdminError, "device tokens"):
+            adm.import_pairing(_tar(self.base / "n.tar", no_tokens), self.state)
         badtok = dict(GOOD, sdk_token=b"mgst_short")
         with self.assertRaisesRegex(adm.AdminError, "SDK token"):
             adm.import_pairing(_tar(self.base / "t.tar", badtok), self.state)
 
     def test_refuses_to_replace_a_different_pairing_without_force(self) -> None:
         adm.import_pairing(_tar(self.base / "a.tar", GOOD), self.state)
-        other = dict(GOOD, **{"pairing.json": b'{"noise_host": "y"}'})
+        other = dict(GOOD, **{"pairing.json": b'{"noise_host": "y", "access_token": "a", "refresh_token": "r"}'})
         src = _tar(self.base / "b.tar", other)
         with self.assertRaisesRegex(adm.AdminError, "--force"):
             adm.import_pairing(src, self.state)

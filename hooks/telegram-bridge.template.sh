@@ -231,6 +231,7 @@ if [[ "$count" != "0" ]]; then
 # First-run backlog guard: when offset is empty on initial setup, advance the
 # cursor past stale pre-install messages without waking Muse.
 if [[ -z "$offset" && "$SKIP_BACKLOG_FIRST_RUN" == "true" ]]; then
+  [[ "$DRY" == "1" ]] && silent "dry run: would skip first-run backlog of $count update(s)"
   init_offset="$(printf '%s' "$raw" | jq -r '([.result[].update_id] | max) + 1')"
   init_state="$(printf '%s' "$state" | jq -c --argjson off "$init_offset" '.offset = $off')"
   hook_state_set "$init_state"
@@ -312,10 +313,6 @@ new_callbacks="$(printf '%s' "$callbacks" | jq -c --argjson seen "$seen_keys" \
 new_msg_keys="$(printf '%s' "$new_messages" | jq -c '[.[] | (if .is_edited then "e:" + (.chat_id|tostring) + ":" + (.message_id|tostring) + ":" + ((.edit_date // .update_id)|tostring) else "m:" + (.chat_id|tostring) + ":" + (.message_id|tostring) end)]')"
 new_cb_keys="$(printf '%s' "$new_callbacks" | jq -c '[.[] | "cb:" + .callback_id]')"
 all_new_keys="$(jq -cn --argjson a "$new_msg_keys" --argjson b "$new_cb_keys" '$a + $b')"
-if [[ "$DRY" != "1" && "$(printf '%s' "$all_new_keys" | jq -r 'length')" != "0" ]]; then
-  jq_write_locked "$SEEN" --argjson keys "$all_new_keys" --argjson now "$now_s" \
-    '. + [$keys[] | {key: ., ts: $now}] | sort_by(.ts) | .[-500:]'
-fi
 
 # --- 3-way zero-token router (DROP / AMBIENT / WAKE) ---
 router_allowlist="$(printf '%s' "$state" | jq -c '.allowlist // []')"
@@ -325,8 +322,16 @@ route_out="$(printf '%s' "$new_messages" | python3 "$ROUTER_BIN"   --bot-id "$BO
 new_messages="$(printf '%s' "$route_out" | jq -c '.wake // []')"
 ambient_by_bucket="$(printf '%s' "$route_out" | jq -c '.ambient_by_bucket // {}')"
 
+# Button taps pass the same fail-closed user allowlist as DMs. A stranger's tap
+# gets no receipt, no wake and no log line; it is only marked seen below.
+new_callbacks="$(printf '%s' "$new_callbacks" | jq -c --argjson allow "$router_allowlist" \
+  '[.[] | select((.from_id | tostring) as $f | ($allow | map(tostring) | index($f)) != null)]')"
+
 # Answer every NEW callback_query immediately before waking the worker.
 cb_ids="$(printf '%s' "$new_callbacks" | jq -r '.[].callback_id')"
+if [[ "$DRY" == "1" && -n "$cb_ids" ]]; then
+  silent "dry run: would answer $(printf '%s' "$new_callbacks" | jq -r 'length') callback(s)"
+fi
 if [[ -n "$cb_ids" ]]; then
   flags_json=""
   while IFS= read -r cbid; do
@@ -386,6 +391,13 @@ if [[ "$(printf '%s' "$new_messages" | jq -r 'length')" != "0" || "$(printf '%s'
   printf '%s' "$new_batches" | python3 "$QUEUE_STORE" --queue-dir "$QUEUE_DIR" enqueue --now "$now_s" >/dev/null
 fi
 
+# Mark updates seen only after they are queued: a crash in between must leave
+# them unseen, so Telegram's redelivery queues them instead of dropping them.
+if [[ "$DRY" != "1" && "$(printf '%s' "$all_new_keys" | jq -r 'length')" != "0" ]]; then
+  jq_write_locked "$SEEN" --argjson keys "$all_new_keys" --argjson now "$now_s" \
+    '. + [$keys[] | {key: ., ts: $now}] | sort_by(.ts) | .[-500:]'
+fi
+
 # Light "typing..." in each (chat_id, message_thread_id) bucket. Best-effort only.
 if [[ "$(printf '%s' "$new_messages" | jq -r 'length')" != "0" ]]; then
   while IFS=$'\t' read -r cid tid; do
@@ -409,12 +421,12 @@ if [[ "$DRY" != "1" && "$(printf '%s' "$new_messages" | jq -r 'length')" != "0" 
   while IFS=$'\t' read -r cid tid mid; do
     [[ -n "$cid" && -n "$mid" ]] || continue
     if [[ "$TYPING_KEEPER_ENABLED" == "true" && -f "$_BIN_DIR/typing_keeper.py" ]]; then
-      nohup python3 "$_BIN_DIR/typing_keeper.py" --chat-id "$cid" --message-id "$mid" --thread-id "${tid:-null}" --max-secs "$TYPING_MAX_SECS" >/dev/null 2>&1 </dev/null &
+      nohup python3 "$_BIN_DIR/typing_keeper.py" --chat-id "$cid" --message-id "$mid" --thread-id "${tid:-null}" --max-secs "$TYPING_MAX_SECS" >/dev/null 2>&1 </dev/null 8>&- &
     fi
     if [[ "$STUCK_WATCHDOG_ENABLED" == "true" && -f "$_BIN_DIR/stuck_watchdog.py" ]]; then
-      nohup python3 "$_BIN_DIR/stuck_watchdog.py" --chat-id "$cid" --message-id "$mid" --thread-id "${tid:-null}" --threshold "$STUCK_THRESHOLD_SECS" >/dev/null 2>&1 </dev/null &
+      nohup python3 "$_BIN_DIR/stuck_watchdog.py" --chat-id "$cid" --message-id "$mid" --thread-id "${tid:-null}" --threshold "$STUCK_THRESHOLD_SECS" >/dev/null 2>&1 </dev/null 8>&- &
     fi
-  done < <(printf '%s' "$new_messages" | jq -r '[.[] | select(.media_kind != "service")] | group_by([.chat_id, .message_thread_id])[] | max_by(.message_id) | "\(.chat_id)\t\(.message_thread_id // "")\t\(.message_id)"')
+  done < <(printf '%s' "$new_messages" | jq -r '[.[] | select(.media_kind != "service")] | group_by([.chat_id, .message_thread_id])[] | max_by(.message_id) | "\(.chat_id)\t\(.message_thread_id // "null")\t\(.message_id)"')
 fi
 
 if [[ "$DRY" != "1" ]]; then
@@ -444,6 +456,13 @@ if [[ -s "$WARM" ]]; then
   fi
 fi
 
+# Build the payload only from batches this run claimed: a warm worker may have
+# taken some of the listed ones since reclaim-and-list ran.
+to_wake="$(python3 "$QUEUE_STORE" --queue-dir "$QUEUE_DIR" claim-pending --now "$now_s" --reclaim-secs "$RECLAIM_SECS" || true)"
+if [[ "$(printf '%s' "$to_wake" | jq -r 'length' 2>/dev/null || printf '0')" == "0" ]]; then
+  silent "queued batches already claimed"
+fi
+
 wake_messages="$(printf '%s' "$to_wake" | jq -c '[.[].messages[]]')"
 wake_callbacks="$(printf '%s' "$to_wake" | jq -c '[.[].callbacks[]]')"
 wake_batch_ids="$(printf '%s' "$to_wake" | jq -c '[.[].batch_id]')"
@@ -455,9 +474,8 @@ payload="$(jq -cn --argjson batches "$to_wake" --argjson messages "$wake_message
 log "messages_received" "$(jq -cn --argjson n "$(printf '%s' "$wake_messages" | jq -r 'length')" \
   --argjson c "$(printf '%s' "$wake_callbacks" | jq -r 'length')" '{count: $n, callbacks: $c}')"
 
-# Mark inflight BEFORE wake under lock; revert on wake failure.
+# Claim (mark inflight) BEFORE wake under one lock; revert on wake failure.
 mapfile -t wake_id_arr < <(printf '%s' "$wake_batch_ids" | jq -r '.[]')
-python3 "$QUEUE_STORE" --queue-dir "$QUEUE_DIR" mark-processing --now "$now_s" "${wake_id_arr[@]}"
 if wake "telegram messages received" "$payload"; then
   : # unreachable on success: wake() exits 0 inside _hatch_hook_emit
 else

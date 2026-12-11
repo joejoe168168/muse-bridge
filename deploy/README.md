@@ -90,7 +90,8 @@ Check it worked, then pack the three state files and copy them to the server:
 
 ```sh
 sudo env MUSEGADGET_STATE_DIR=/root/muse-pairing/$NAME musegadget info   # paired: yes
-sudo tar -C /root/muse-pairing/$NAME -cf - identity.json pairing.json sdk_token > $NAME.tar
+# umask 077: the archive holds credentials, so only you may read it (here and after scp)
+(umask 077; sudo tar -C /root/muse-pairing/$NAME -cf - identity.json pairing.json sdk_token > $NAME.tar)
 scp $NAME.tar you@server:
 sudo rm -rf /root/muse-pairing/$NAME $NAME.tar
 ```
@@ -109,7 +110,10 @@ shred -u ~/alpha.tar
 It asks for the bot's token from @BotFather (input hidden). It then creates
 the account `muse-alpha` and the bot's inbox, imports the pairing, and adds the
 bot to the config. Finally it starts the gadget once to check that it reaches
-Muse.
+Muse. If it doesn't, the script ends with an error (exit code 3) instead of
+"Done": the bot is configured but can't answer until the pairing works. Only
+one `add-account.sh` runs at a time; a second one started meanwhile stops with
+an error, so rerun it when the first has finished.
 
 Choose who each bot answers:
 

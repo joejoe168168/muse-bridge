@@ -54,8 +54,11 @@ class Notifier(Protocol):
     async def set_status(self, text: str) -> None:
         """Replace the progress line (best effort)."""
 
-    async def publish(self, text: str, *, first: bool) -> None:
-        """Deliver one completed assistant message to the chat."""
+    async def publish(self, text: str, *, first: bool, checkpoint: tuple | None = None) -> None:
+        """Deliver one completed assistant message to the chat.
+
+        ``checkpoint`` (store, account, muse_msg_id) lets a multi-chunk send
+        skip the chunks already accepted on an earlier attempt."""
 
 
 class TurnDriver:
@@ -704,7 +707,10 @@ class TurnDriver:
                 else:
                     out_text = text
                 try:
-                    await self.notifier.publish(out_text, first=not self._first_published)
+                    await self.notifier.publish(
+                        out_text, first=not self._first_published,
+                        checkpoint=(self.store, self.account, message_id),
+                    )
                 except Exception as exc:
                     self.store.event(
                         self.turn_id, "deliver_failed", {"id": message_id, "error": str(exc)}
@@ -726,7 +732,10 @@ class TurnDriver:
                 out_text = text
             try:
                 if out_text:
-                    await self.notifier.publish(out_text, first=not self._first_published)
+                    await self.notifier.publish(
+                        out_text, first=not self._first_published,
+                        checkpoint=(self.store, self.account, message_id),
+                    )
             except Exception as exc:
                 self.store.event(
                     self.turn_id, "deliver_failed", {"id": message_id, "error": str(exc)}
@@ -801,13 +810,16 @@ class TurnDriver:
         status = "finished" if reason in ("finished", "empty") else reason
         task = self.view.task_result or ("completed" if status == "finished" else "")
         elapsed = int(time.monotonic() - started)
+        # Deliver while the turn is still open: the restart sweep only picks up
+        # finished turns, so marking it finished first would let the sweep and
+        # this send post the same reply at once.
+        await self._deliver_ready(final=True)
         self.store.update(
             self.turn_id,
             status=status,
             task_result=task,
             reply_text=self.view.joined_text()[:60000],
         )
-        await self._deliver_ready(final=True)
 
         if reason == "empty":
             await self.notifier.publish("Muse 已结束这次任务，但没有返回可展示的文本。", first=True)

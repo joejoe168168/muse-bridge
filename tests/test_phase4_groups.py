@@ -10,6 +10,7 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
 ROUTER = str(REPO / "telegram-bridge/bin/router.py")
+TEMPLATE = REPO / "telegram-bridge/config.template.json"
 
 
 class TestPhase4GroupsAndMultiBot(unittest.TestCase):
@@ -94,6 +95,23 @@ class TestPhase4GroupsAndMultiBot(unittest.TestCase):
             # Bot B has its own isolated ambient namespace (cannot see Bot A's file)
             self.assertTrue((base / "ambient/muse_a_bot/-100111-t5.jsonl").is_file())
             self.assertFalse((base / "ambient/muse_b_bot/-100111-t5.jsonl").exists())
+
+    def test_no_listed_group_means_no_group(self):
+        """The shipped template lists no group; a mention in any group must not wake."""
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp) / "tb"
+            base.mkdir()
+            msg = [{"message_id": 1, "chat_id": -100777, "from_id": 12345, "mentions_bot": True,
+                    "text": "@muse_a_bot hi", "media_kind": "text"}]
+            for cfg_text in (TEMPLATE.read_text(encoding="utf-8"), "{not json"):
+                cfg = base / "config.json"
+                cfg.write_text(cfg_text)
+                p = subprocess.run([
+                    "python3", ROUTER, "--bot-id", "muse_a_bot", "--base-dir", str(base),
+                    "--config", str(cfg), "--allowlist", "[12345]", "--now", "5000",
+                ], input=json.dumps(msg), text=True, capture_output=True, check=True)
+                res = json.loads(p.stdout)
+                self.assertEqual((len(res["wake"]), res["drop_count"]), (0, 1), cfg_text[:20])
 
     def test_is_group_admin_helper(self):
         mock_dc = types.ModuleType("dynamic_credentials")

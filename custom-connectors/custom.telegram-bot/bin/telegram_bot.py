@@ -100,6 +100,32 @@ def _ledger_lookup(chat_id, key):
     return None
 
 
+def _ledger_reserve(chat_id, key, force_retry=False):
+    """Claim ``key`` for one send before any network I/O.
+
+    Returns the entry that blocks the send (SENT, or UNKNOWN unless
+    force_retry), or None after recording this send as UNKNOWN. The check and
+    the claim share one lock, so two concurrent senders can't both pass, and a
+    crash mid-send leaves UNKNOWN behind instead of inviting a blind resend.
+    """
+    now = time.time()
+    with _file_lock(LEDGER_PATH):
+        entries = [e for e in _ledger_load_unlocked() if now - e.get("ts", 0) <= LEDGER_TTL_SECS]
+        same = lambda e: e.get("chat_id") == str(chat_id) and e.get("key") == key  # noqa: E731
+        for entry in entries:
+            if same(entry):
+                st = entry.get("status", "SENT")
+                if st == "SENT" or (st == "UNKNOWN" and not force_retry):
+                    return entry
+        entries = [e for e in entries if not same(e)]
+        entries.append({
+            "chat_id": str(chat_id), "key": key, "status": "UNKNOWN",
+            "message_ids": [], "error": "send in progress", "ts": now,
+        })
+        _ledger_save_unlocked(entries[-LEDGER_MAX_ENTRIES:])
+    return None
+
+
 def _ledger_record(chat_id, key, message_ids, status="SENT", error=""):
     now = time.time()
     with _file_lock(LEDGER_PATH):
@@ -209,9 +235,17 @@ def _is_parse_error(result_or_body):
     return "parse entities" in text or "can't find end of" in text
 
 
+def _retry_may_duplicate(method):
+    """True for methods that post something new: repeating them after a timeout
+    or a 5xx (where Telegram may already have accepted the first) can post twice."""
+    return method.startswith(("send", "forward", "copy")) and method != "sendChatAction"
+
+
 def call(method, payload=None, retries=None):
     if retries is None:
         retries = 0 if method == "getUpdates" else MAX_RETRIES
+    # 429 means Telegram refused the request, so it is always safe to repeat.
+    ambiguous_retries = 0 if _retry_may_duplicate(method) else retries
     url = build_url(method)
     data = None
     headers = {}
@@ -243,7 +277,7 @@ def call(method, payload=None, retries=None):
                 time.sleep(min(max(retry_after, 1), MAX_RETRY_AFTER_SECS))
                 attempt += 1
                 continue
-            if exc.code >= 500 and attempt < retries:
+            if exc.code >= 500 and attempt < ambiguous_retries:
                 time.sleep(2 ** attempt)
                 attempt += 1
                 continue
@@ -251,7 +285,7 @@ def call(method, payload=None, retries=None):
                 return body_json
             raise
         except (urllib.error.URLError, TimeoutError, OSError):
-            if attempt < retries:
+            if attempt < ambiguous_retries:
                 time.sleep(2 ** attempt)
                 attempt += 1
                 continue
@@ -286,7 +320,7 @@ def send_message_once(chat_id, payload, idempotency_key=None, force_retry=False)
     be retried safely; SENT entries return duplicate=True without calling the API.
     """
     if idempotency_key:
-        hit = _ledger_lookup(chat_id, idempotency_key)
+        hit = _ledger_reserve(chat_id, idempotency_key, force_retry)
         if hit is not None:
             st = hit.get("status", "SENT")
             if st == "SENT":
@@ -298,13 +332,13 @@ def send_message_once(chat_id, payload, idempotency_key=None, force_retry=False)
                     "message_id": ids[0] if ids else None,
                     "message_ids": ids,
                 }
-            if st == "UNKNOWN" and not force_retry:
-                return {
-                    "ok": False,
-                    "ambiguous": True,
-                    "status": "UNKNOWN",
-                    "error": "previous send timed out with unknown delivery state; inspect before retrying",
-                }
+            return {
+                "ok": False,
+                "ambiguous": True,
+                "status": "UNKNOWN",
+                "error": "a send with this key is in progress or timed out with unknown "
+                         "delivery state; inspect before retrying",
+            }
     try:
         result = _call_with_parse_fallback("sendMessage", payload)
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
@@ -568,6 +602,7 @@ def call_multipart(method, fields, file_field, file_path):
     url = build_url(method)
     headers = {"Content-Type": f"multipart/form-data; boundary={boundary}"}
     raw_body = bytes(body)
+    ambiguous_retries = 0 if _retry_may_duplicate(method) else MAX_RETRIES
 
     attempt = 0
     while True:
@@ -591,7 +626,7 @@ def call_multipart(method, fields, file_field, file_path):
                 time.sleep(min(max(retry_after, 1), MAX_RETRY_AFTER_SECS))
                 attempt += 1
                 continue
-            if exc.code >= 500 and attempt < MAX_RETRIES:
+            if exc.code >= 500 and attempt < ambiguous_retries:
                 time.sleep(2 ** attempt)
                 attempt += 1
                 continue
@@ -599,7 +634,7 @@ def call_multipart(method, fields, file_field, file_path):
                 return body_json
             raise
         except (urllib.error.URLError, TimeoutError, OSError):
-            if attempt < MAX_RETRIES:
+            if attempt < ambiguous_retries:
                 time.sleep(2 ** attempt)
                 attempt += 1
                 continue
@@ -770,6 +805,11 @@ def main():
         if args.offset is not None:
             payload["offset"] = args.offset
         result = call("getUpdates", payload, retries=0)
+        if not (isinstance(result, dict) and result.get("ok")):
+            # 401 / 409 come back as JSON; the poll hook must see a failed poll,
+            # not an empty one, so it counts failures and alerts.
+            print(json.dumps(result, ensure_ascii=False))
+            sys.exit(1)
     elif args.command == "send-message":
         result = send_text(
             args.chat_id,

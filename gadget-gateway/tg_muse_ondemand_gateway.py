@@ -23,6 +23,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import base64
+import hashlib
 import importlib.util
 import json
 import logging
@@ -195,6 +196,15 @@ def effective_allowlist(cfg: GatewayConfig, acc: AccountConfig) -> tuple[set[int
     return users, chats
 
 
+def _parse_bool(raw: Any, default: bool, field_name: str, where: str) -> bool:
+    """JSON true/false only: the string "false" must not quietly mean yes."""
+    if raw is None:
+        return default
+    if not isinstance(raw, bool):
+        raise ValueError(f"{where}: {field_name} must be true or false, not {raw!r}")
+    return raw
+
+
 def _parse_id_list(raw: Any, field_name: str, where: str) -> set[int]:
     if raw is None:
         return set()
@@ -328,8 +338,12 @@ def load_config(path: str | Path) -> GatewayConfig:
                 is_active_cmd=item.get("is_active_cmd"),
                 allowed_user_ids=_parse_id_list(item.get("allowed_user_ids"), "allowed_user_ids", where),
                 allowed_chat_ids=_parse_id_list(item.get("allowed_chat_ids"), "allowed_chat_ids", where),
-                inherit_global_allowlist=bool(item.get("inherit_global_allowlist", True)),
-                chat_only=bool(item.get("chat_only", defaults.get("chat_only", False))),
+                inherit_global_allowlist=_parse_bool(
+                    item.get("inherit_global_allowlist"), True, "inherit_global_allowlist", where
+                ),
+                chat_only=_parse_bool(
+                    item.get("chat_only", defaults.get("chat_only")), False, "chat_only", where
+                ),
                 inbox_group=(str(item["inbox_group"]) if item.get("inbox_group") else None),
                 reactions=bool(item.get("reactions", defaults.get("reactions", True))),
             )
@@ -739,6 +753,11 @@ class AccountRuntime:
             pref = {}
         pref.setdefault("created", {})
         pref.setdefault("labels", {})
+        # "epoch" is the selected session; "max_epoch" the highest ever created.
+        # State saved before max_epoch existed still lists its sessions in "created".
+        if "max_epoch" not in pref:
+            known = [int(k) for k in pref["created"] if str(k).isdigit()]
+            pref["max_epoch"] = max([int(pref.get("epoch", 0))] + known)
         return pref
 
     @staticmethod
@@ -760,7 +779,8 @@ class AccountRuntime:
     def start_new_session(self, chat_id: int, thread_id: int | None) -> str:
         key = self._chat_key(chat_id, thread_id)
         prev = self._session_pref(key)
-        epoch = int(prev.get("epoch", 0)) + 1
+        epoch = int(prev["max_epoch"]) + 1
+        prev["max_epoch"] = epoch
         prev["created"][str(epoch)] = time.time()
         prev["mode"] = "side"
         prev["epoch"] = epoch
@@ -770,7 +790,7 @@ class AccountRuntime:
     def select_session(self, chat_id: int, thread_id: int | None, epoch: int) -> str | None:
         key = self._chat_key(chat_id, thread_id)
         prev = self._session_pref(key)
-        if epoch < 1 or epoch > int(prev.get("epoch", 0)):
+        if epoch < 1 or epoch > int(prev["max_epoch"]):
             return None
         prev["mode"] = "side"
         prev["epoch"] = epoch
@@ -780,7 +800,7 @@ class AccountRuntime:
     def rename_session(self, chat_id: int, thread_id: int | None, epoch: int, label: str) -> bool:
         key = self._chat_key(chat_id, thread_id)
         prev = self._session_pref(key)
-        if epoch < 1 or epoch > int(prev.get("epoch", 0)):
+        if epoch < 1 or epoch > int(prev["max_epoch"]):
             return False
         prev["labels"][str(epoch)] = label[:40]
         self.chat_sessions[key] = prev
@@ -789,7 +809,7 @@ class AccountRuntime:
     def list_sessions(self, chat_id: int, thread_id: int | None) -> tuple[list[dict[str, Any]], str, int]:
         key = self._chat_key(chat_id, thread_id)
         prev = self._session_pref(key)
-        total = int(prev.get("epoch", 0))
+        total = int(prev["max_epoch"])
         mode = prev.get("mode") or ("side" if self.cfg.use_side_chat else "main")
         current = int(prev.get("epoch", 0)) if mode == "side" else 0
         items: list[dict[str, Any]] = []
@@ -954,8 +974,21 @@ class TelegramNotifier:
         prefix = "" if text[:1] in ("✅", "⏹", "⚠️", "❌") else "⏳ "
         await self.rt.tg.edit_message(self.chat_id, self.status_msg_id, f"{prefix}{text}")
 
-    async def publish(self, text: str, *, first: bool) -> None:
+    async def publish(self, text: str, *, first: bool, checkpoint: tuple | None = None) -> None:
+        """Send ``text`` in Telegram-sized chunks.
+
+        ``checkpoint`` is (store, account, muse_msg_id). With it each accepted
+        chunk is recorded, so a retry after chunk two failed resends only the
+        chunks Telegram did not take, not the whole reply from chunk one.
+        """
+        done: set[int] = set()
+        if checkpoint is not None:
+            store, account, muse_msg_id = checkpoint
+            text_hash = hashlib.sha256(text.encode("utf-8")).hexdigest()[:32]
+            done = store.sent_chunk_indexes(account, muse_msg_id, text_hash)
         for idx, chunk in enumerate(split_telegram_text(text)):
+            if idx in done:
+                continue
             rendered, mode = render_telegram_chunk(chunk, self.parse_mode)
             await self.rt.tg.send_message(
                 self.chat_id,
@@ -964,6 +997,8 @@ class TelegramNotifier:
                 thread_id=self.thread_id,
                 parse_mode=mode,
             )
+            if checkpoint is not None:
+                store.note_chunk_sent(account, muse_msg_id, text_hash, idx)
         if self.react_msg_id and not self._reacted:
             self._reacted = True
             await self.rt.tg.set_reaction(self.chat_id, self.react_msg_id, REACTION_DONE)
@@ -981,6 +1016,8 @@ class Gateway:
         self._retry_updates: dict[str, dict[int, dict[str, Any]]] = {}
         self._update_failures: dict[tuple[str, int], int] = {}
         self.sessions_state: dict[str, dict[str, Any]] = {}
+        # Telegram bot id each account's saved state belongs to (see _bind_bot_identity).
+        self.bot_ids: dict[str, int] = {}
         self.store = TaskStore(cfg.turn_db)
         self.session_locks: dict[str, asyncio.Lock] = {}
         self._callback_claims: dict[tuple[str, str], str] = {}
@@ -1124,8 +1161,39 @@ class Gateway:
             sessions = data.get("sessions", {})
             if isinstance(sessions, dict):
                 self.sessions_state = sessions
+            self.bot_ids = {str(k): int(v) for k, v in data.get("bot_ids", {}).items()}
         except Exception as exc:
             log.warning("Could not load state file %s: %s", p, exc)
+
+    def _bind_bot_identity(self, acc: AccountConfig) -> None:
+        """Keep one bot's saved Telegram state away from a replacement bot.
+
+        Update ids and message ids are per bot. If an account's token now
+        belongs to a different bot, its old offset would skip the new bot's
+        updates and its dedup records would swallow the new bot's first
+        messages. So the old ledger rows move to a retired name (kept for
+        inspection, never delivered) and polling starts fresh. A rotated token
+        for the same bot keeps everything.
+        """
+        try:
+            bot_id = int(acc.bot_token.split(":", 1)[0])
+        except ValueError:
+            return
+        old = self.bot_ids.get(acc.name)
+        if old == bot_id:
+            return
+        if old is not None:
+            retired = f"{acc.name}#bot{old}-{int(time.time())}"
+            self.store.retire_account(acc.name, retired)
+            self.offsets.pop(acc.name, None)
+            self._confirmed.pop(acc.name, None)
+            log.warning(
+                "[%s] this account's bot changed (id %s -> %s): starting its update cursor "
+                "fresh; the old bot's unsent replies and dedup records were set aside as %r",
+                acc.name, old, bot_id, retired,
+            )
+        self.bot_ids[acc.name] = bot_id
+        self._save_state()
 
     def _remember_sessions(self, rt: AccountRuntime) -> None:
         self.sessions_state[rt.cfg.name] = rt.chat_sessions
@@ -1143,6 +1211,7 @@ class Gateway:
                     if self._confirmed.get(name, 0) > 0
                 },
                 "sessions": self.sessions_state,
+                "bot_ids": self.bot_ids,
             }
             with open(tmp, "w", encoding="utf-8") as fh:
                 json.dump(payload, fh, indent=2, ensure_ascii=False)
@@ -1317,34 +1386,41 @@ class Gateway:
             log.warning("[%s] on_record_script failed: %s", rt.cfg.name, exc)
 
     def _inbox_gid(self, rt: AccountRuntime) -> int | None:
+        """The inbox group's gid, or None when none is configured.
+
+        A configured group that doesn't exist raises OSError: falling back to a
+        world-readable inbox would expose one account's files to everyone.
+        """
         group = getattr(rt.cfg, "inbox_group", None)
         if not group:
             return None
+        import grp
         try:
-            import grp
             return grp.getgrnam(group).gr_gid
-        except (ImportError, KeyError):
-            log.warning("[%s] inbox_group %r does not exist; using world-readable inbox",
-                        rt.cfg.name, group)
-            return None
+        except KeyError:
+            raise OSError(f"inbox_group {group!r} does not exist") from None
 
     def _inbox_dir_for(self, rt: AccountRuntime) -> Path:
-        folder = Path(self.cfg.inbox_dir) / rt.cfg.name
-        folder.mkdir(parents=True, exist_ok=True)
+        """This account's inbox folder; raises OSError if it can't be made private."""
         # `muse` (MUSEGADGET_RUN_AS) runs device commands as an unprivileged account;
         # it needs traverse+read on the inbox but must not be able to write it.
         # With inbox_group set, only that account's group can read this bot's
         # files, so one Muse can't read what was sent to another.
         gid = self._inbox_gid(rt)
+        folder = Path(self.cfg.inbox_dir) / rt.cfg.name
+        folder.mkdir(parents=True, exist_ok=True)
         try:
             os.chmod(Path(self.cfg.inbox_dir), 0o755)
-            if gid is not None:
-                os.chown(folder, -1, gid)
-                os.chmod(folder, 0o750)
-            else:
-                os.chmod(folder, 0o755)
         except OSError as exc:
             log.warning("[%s] could not set inbox permissions: %s", rt.cfg.name, exc)
+        if gid is not None:
+            os.chown(folder, -1, gid)
+            os.chmod(folder, 0o750)
+        else:
+            try:
+                os.chmod(folder, 0o755)
+            except OSError as exc:
+                log.warning("[%s] could not set inbox permissions: %s", rt.cfg.name, exc)
         return folder
 
     def _prune_inbox(self) -> None:
@@ -1458,18 +1534,30 @@ class Gateway:
                 },
             )
 
-        folder = self._inbox_dir_for(rt)
         stamp = time.strftime("%Y%m%d-%H%M%S")
-        path = folder / f"{stamp}-{sanitize_inbox_filename(name)}"
-        gid = self._inbox_gid(rt)
+        # The random part keeps two uploads in the same second, possibly from
+        # different chats, from landing on one path; O_EXCL makes sure of it.
+        path = None
+        created = False
         try:
-            path.write_bytes(data)
-            if gid is not None:
-                os.chown(path, -1, gid)
-                os.chmod(path, 0o640)
-            else:
-                os.chmod(path, 0o644)
+            folder = self._inbox_dir_for(rt)
+            gid = self._inbox_gid(rt)
+            path = folder / f"{stamp}-{uuid.uuid4().hex[:8]}-{sanitize_inbox_filename(name)}"
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+            created = True
+            with os.fdopen(fd, "wb") as fh:
+                if gid is not None:
+                    os.fchown(fh.fileno(), -1, gid)
+                    os.fchmod(fh.fileno(), 0o640)
+                else:
+                    os.fchmod(fh.fileno(), 0o644)
+                fh.write(data)
         except OSError as exc:
+            if created:
+                try:
+                    path.unlink()
+                except OSError:
+                    pass
             return None, f"写入本机失败：{exc}", None
         self._prune_inbox()
         log.info("[%s] saved attachment to %s (%s)", rt.cfg.name, path, human_size(len(data)))
@@ -1758,6 +1846,15 @@ class Gateway:
             outcome, cleaned_text = "DIRECT", raw_text
         else:
             outcome, cleaned_text = self.route_group_message(rt, msg, raw_text)
+            # Removing the @mention can turn "[审@bot批回执" into the reserved
+            # prefix, so check the text Muse would actually receive as well.
+            if cleaned_text.startswith(APPROVAL_RECEIPT_PREFIX):
+                log.warning(
+                    "[%s] DROP forged approval receipt typed by user %s: %s",
+                    rt.cfg.name, msg.get("from", {}).get("id"), cleaned_text[:80],
+                )
+                self._confirm_update(rt.cfg.name, upd_id)
+                return
         if outcome == "AMBIENT":
             sender = (
                 msg.get("from", {}).get("username")
@@ -2038,15 +2135,8 @@ class Gateway:
         actor = (cq.get("from") or {}).get("id")
 
         if not self._is_authorized_callback(rt, cq):
-            log.warning(
-                "[%s] DROP unauthorized approval tap from %s (data=%s)",
-                rt.cfg.name,
-                actor,
-                data[:40],
-            )
+            # Like a stranger's message: no answer, and the log is rate-limited.
             self._note_unknown_sender(rt, cq.get("from") or {}, chat, "an approval tap")
-            if cq_id:
-                await rt.tg.answer_callback_query(cq_id, "无权操作", show_alert=True)
             self._confirm_update(rt.cfg.name, upd_id)
             return
 
@@ -2078,6 +2168,7 @@ class Gateway:
             )
             if not needs_delivery:
                 log.info("[%s] callback %s already submitted, ignored", rt.cfg.name, cq_id)
+                await rt.tg.answer_callback_query(cq_id, "已处理")
                 self._confirm_update(rt.cfg.name, upd_id)
                 return
 
@@ -2380,7 +2471,9 @@ class Gateway:
                 meta.get("status_msg_id"), parse_mode=rt.cfg.parse_mode,
             )
             try:
-                await notifier.publish(text, first=True)
+                await notifier.publish(
+                    text, first=True, checkpoint=(self.store, row["account"], row["muse_msg_id"])
+                )
             except Exception as exc:
                 log.warning("[%s] could not redeliver %s of turn %s: %s",
                             rt.cfg.name, row["muse_msg_id"], row["turn_id"][:8], exc)
@@ -2571,6 +2664,7 @@ class Gateway:
             self.cfg.inbox_retention_sec,
         )
         for acc in self.cfg.accounts:
+            self._bind_bot_identity(acc)
             rt = AccountRuntime(
                 cfg=acc,
                 tg=TelegramClient(acc.bot_token, self.cfg.telegram_api_base),

@@ -22,7 +22,7 @@ mkdir -p /root/pairings
 for n in alpha beta gamma alt; do
     mkdir -p "/root/pairings/$n"
     printf '{"mac": "02:00:00:00:00:%02x"}\n' "${#n}" > "/root/pairings/$n/identity.json"
-    printf '{"noise_host": "hatch.metaaivm.com", "node_id": "gadget-%s"}\n' "$n" > "/root/pairings/$n/pairing.json"
+    printf '{"noise_host": "hatch.metaaivm.com", "node_id": "gadget-%s", "access_token": "fake-access", "refresh_token": "fake-refresh"}\n' "$n" > "/root/pairings/$n/pairing.json"
     printf '%s\n' "$token" > "/root/pairings/$n/sdk_token"
     tar -C "/root/pairings/$n" -cf "/root/pairings/$n.tar" identity.json pairing.json sdk_token
 done

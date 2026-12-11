@@ -54,8 +54,14 @@ if [[ "$CMD" == "restore" ]]; then
   [[ -f "$ARCHIVE_PATH" ]] || { echo '{"ok": false, "error": "archive_not_found"}'; exit 1; }
   mkdir -p "$BASE_DIR"
   chmod 700 "$BASE_DIR" 2>/dev/null || true
+  # --skip-old-files already makes existing files a no-op; any other tar error
+  # (empty, corrupt or foreign archive) must fail the restore, not report ok.
+  if ! tar -tzf "$ARCHIVE_PATH" >/dev/null 2>&1; then
+    echo '{"ok": false, "error": "archive_unreadable"}'
+    exit 1
+  fi
   if [[ "$MODE" == "merge" ]]; then
-    tar -xzf "$ARCHIVE_PATH" --skip-old-files -C "$BASE_DIR" 2>/dev/null || true
+    tar -xzf "$ARCHIVE_PATH" --skip-old-files -C "$BASE_DIR"
   else
     tar -xzf "$ARCHIVE_PATH" -C "$BASE_DIR"
   fi

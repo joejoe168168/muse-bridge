@@ -75,7 +75,8 @@ bash ~/workspace/telegram-bridge/bin/doctor.sh
 ```
 
 ## Step 5 — Optional Multi-Bot Group & Plugins
-- **Multi-bot supergroup**: Add each Muse bot to a Telegram supergroup with Topics enabled. Keep `group_prefilter.require_mention_default: true` and `ambient_buffer_enabled: true` so unmentioned group messages cost **0 tokens** while still preserving recent context.
+- **Groups are closed by default**: the bot ignores every group whose chat ID is not in `security.allowed_group_ids` (or a key of `groups`) in `config.json`. Add a group's ID there only after the owner confirms it in the main Muse session.
+- **Multi-bot supergroup**: Add each Muse bot to a Telegram supergroup with Topics enabled, and list its chat ID as above. Keep `group_prefilter.require_mention_default: true` and `ambient_buffer_enabled: true` so unmentioned group messages cost **0 tokens** while still preserving recent context.
 - **External memory sync**: To sync turns to Hindsight, Notion, or a webhook, point `hooks.on_record_script` in `config.json` to an executable script; `record-state.py` invokes it asynchronously via stdin JSON.
 
 ## Reply Style Guidelines

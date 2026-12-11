@@ -6,6 +6,7 @@ import sys
 import tempfile
 import types
 import unittest
+from unittest import mock
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
@@ -80,22 +81,27 @@ class TestPhase2Reliability(unittest.TestCase):
             tb.LEDGER_PATH = os.path.join(tmp, "ledger.json")
             call_count = {"n": 0}
 
-            def timeout_call(method, payload=None, retries=None):
-                call_count["n"] += 1
-                raise TimeoutError("simulated read timeout")
+            # Fail below call() so its retry loop runs: a timed-out sendMessage
+            # may already have been posted, so it must go out exactly once.
+            class TimeoutOpener:
+                def open(self, request, timeout=None):
+                    call_count["n"] += 1
+                    raise TimeoutError("simulated read timeout")
 
-            tb.call = timeout_call
-            r1 = tb.send_text("123", "hello", idempotency_key="k_timeout")
-            self.assertFalse(r1["ok"])
-            self.assertEqual(r1["status"], "UNKNOWN")
-            self.assertTrue(r1["ambiguous"])
-            self.assertEqual(call_count["n"], 1)
+            tb.build_url = lambda method: "https://api.telegram.invalid/bot0/" + method
+            with mock.patch.object(tb.urllib.request, "build_opener", lambda *h: TimeoutOpener()), \
+                    mock.patch.object(tb.time, "sleep", lambda secs: None):
+                r1 = tb.send_text("123", "hello", idempotency_key="k_timeout")
+                self.assertFalse(r1["ok"])
+                self.assertEqual(r1["status"], "UNKNOWN")
+                self.assertTrue(r1["ambiguous"])
+                self.assertEqual(call_count["n"], 1)
 
-            # Second call with same key must NOT hit API again (blocks blind double-send)
-            r2 = tb.send_text("123", "hello", idempotency_key="k_timeout")
-            self.assertFalse(r2["ok"])
-            self.assertEqual(r2["status"], "UNKNOWN")
-            self.assertEqual(call_count["n"], 1)
+                # Second call with same key must NOT hit API again (blocks blind double-send)
+                r2 = tb.send_text("123", "hello", idempotency_key="k_timeout")
+                self.assertFalse(r2["ok"])
+                self.assertEqual(r2["status"], "UNKNOWN")
+                self.assertEqual(call_count["n"], 1)
 
     def test_dry_run_and_bridge_stop_and_failure_throttle(self):
         with tempfile.TemporaryDirectory() as tmp:

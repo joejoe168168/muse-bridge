@@ -451,6 +451,15 @@ CREATE TABLE IF NOT EXISTS processed_updates (
     ts      REAL NOT NULL,
     PRIMARY KEY (account, upd_id)
 );
+CREATE TABLE IF NOT EXISTS sent_chunks (
+    account     TEXT NOT NULL,
+    muse_msg_id TEXT NOT NULL,
+    text_hash   TEXT NOT NULL,
+    idx         INTEGER NOT NULL,
+    ts          REAL NOT NULL,
+    PRIMARY KEY (account, muse_msg_id, text_hash, idx)
+);
+
 CREATE TABLE IF NOT EXISTS callbacks (
     account           TEXT NOT NULL,
     callback_query_id TEXT NOT NULL,
@@ -659,6 +668,37 @@ class TaskStore:
                 "UPDATE subscription_gaps SET ended_at = ? WHERE id = ?", (time.time(), gap_id)
             )
 
+    # -- per-chunk delivery checkpoint ----------------------------------------
+    def sent_chunk_indexes(self, account: str, muse_msg_id: str, text_hash: str) -> set[int]:
+        """Chunks of this exact text that Telegram already accepted."""
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT idx FROM sent_chunks WHERE account=? AND muse_msg_id=? AND text_hash=?",
+                (account, muse_msg_id, text_hash),
+            ).fetchall()
+        return {int(r[0]) for r in rows}
+
+    def note_chunk_sent(self, account: str, muse_msg_id: str, text_hash: str, idx: int) -> None:
+        with self._lock, self._db:
+            self._db.execute(
+                "INSERT OR IGNORE INTO sent_chunks (account, muse_msg_id, text_hash, idx, ts)"
+                " VALUES (?,?,?,?,?)",
+                (account, muse_msg_id, text_hash, idx, time.time()),
+            )
+
+    def retire_account(self, account: str, retired: str) -> None:
+        """Move every ledger row of ``account`` to the name ``retired``.
+
+        Nothing runs under that name, so its turns are never resumed or swept
+        and its dedup records no longer match the account's new updates.
+        """
+        with self._lock, self._db:
+            for table in ("turns", "turn_replies", "delivered_messages", "sent_chunks",
+                          "subscription_gaps", "processed_updates", "callbacks"):
+                self._db.execute(
+                    f"UPDATE {table} SET account = ? WHERE account = ?", (retired, account)
+                )
+
     def close(self) -> None:
         with self._lock:
             try:
@@ -727,9 +767,22 @@ class TaskStore:
         *, chat_id: int | None = None, thread_id: int | None = None,
         msg_id: int | None = None, actor: str = "",
     ) -> bool:
-        """Record before side effects. Duplicate taps may inspect, not reset, the outbox."""
+        """Record before side effects. Duplicate taps may inspect, not reset, the outbox.
+
+        One verdict per approval card: once any tap on ``approval_id`` is
+        recorded, a different tap (another user, or a second tap before the
+        keyboard disappeared) returns False and is never delivered.
+        """
         now = time.time()
         with self._lock, self._db:
+            if approval_id:
+                other = self._db.execute(
+                    "SELECT 1 FROM callbacks WHERE account=? AND approval_id=?"
+                    " AND callback_query_id<>? LIMIT 1",
+                    (account, approval_id, callback_query_id),
+                ).fetchone()
+                if other is not None:
+                    return False
             self._db.execute(
                 "INSERT OR IGNORE INTO callbacks (account, callback_query_id, approval_id,"
                 " verdict, ts, chat_id, thread_id, msg_id, actor, next_check)"
@@ -986,6 +1039,8 @@ class TaskStore:
         (sent_chars>0). Message granularity matters: a turn whose first reply
         landed but whose second failed must still redeliver the second one.
         """
+        # No SQL LIMIT: already-sent partials are filtered out below, and limiting
+        # first would let a page of them hide every genuinely pending reply.
         marks = ",".join("?" for _ in ("finished", "empty", "abandoned"))
         with self._lock:
             rows = self._db.execute(
@@ -996,8 +1051,8 @@ class TaskStore:
                 f" WHERE r.text <> '' AND t.status IN ({marks})"
                 " AND NOT EXISTS (SELECT 1 FROM delivered_messages d"
                 "  WHERE d.account = r.account AND d.muse_msg_id = r.muse_msg_id)"
-                " ORDER BY r.updated_at ASC LIMIT ?",
-                (*("finished", "empty", "abandoned"), limit),
+                " ORDER BY r.updated_at ASC",
+                ("finished", "empty", "abandoned"),
             ).fetchall()
         # Keep only rows with a genuine unsent suffix, judged in the raw-text
         # coordinate system: a stale prefix that no longer matches resets to ''.
@@ -1015,6 +1070,8 @@ class TaskStore:
                 d["sent_prefix"] = prefix
                 d["_empty_done"] = True
                 out.append(d)
+            if len(out) >= limit:
+                break
         return out
 
     def open_turns(self, account: str | None = None) -> list[dict[str, Any]]:

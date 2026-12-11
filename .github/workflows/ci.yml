@@ -35,6 +35,7 @@ jobs:
           "$RUNNER_TEMP/venv/bin/pip" install --quiet --no-deps "$RUNNER_TEMP/sdk/linux"
       - name: Run deploy tests (chat-only gadget against the real SDK, polkit rule, admin helper)
         run: |
+          set -o pipefail
           "$RUNNER_TEMP/venv/bin/python" -m unittest discover -s deploy/tests -v 2>&1 | tee "$RUNNER_TEMP/deploy-tests.log"
           ! grep -q 'skipped' "$RUNNER_TEMP/deploy-tests.log"
       - name: Lint deploy scripts

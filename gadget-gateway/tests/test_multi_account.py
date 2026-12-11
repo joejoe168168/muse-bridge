@@ -11,6 +11,7 @@
 """
 from __future__ import annotations
 
+import asyncio
 import grp
 import importlib.util
 import json
@@ -102,6 +103,13 @@ class ConfigTest(unittest.TestCase):
                 path = _write(tmp, {"allowed_user_ids": bad, "accounts": [_acc("a")]})
                 with self.assertRaises(ValueError):
                     gw.load_config(path)
+            # A quoted "false" must not read as true and hand the bot to global users.
+            path = _write(tmp, {
+                "allowed_user_ids": [OWNER],
+                "accounts": [_acc("a", allowed_user_ids=[FRIEND], inherit_global_allowlist="false")],
+            })
+            with self.assertRaisesRegex(ValueError, "inherit_global_allowlist"):
+                gw.load_config(path)
 
     def test_duplicate_token_or_name_is_refused(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -187,6 +195,96 @@ class GatewayUnitTest(unittest.TestCase):
             folder = g._inbox_dir_for(self._rt(acc))
             self.assertEqual(oct(folder.stat().st_mode & 0o777), "0o750")
             self.assertEqual(folder.stat().st_gid, os.getgid())
+
+    def test_new_session_after_selecting_an_older_one_gets_a_fresh_id(self) -> None:
+        rt = self._rt(gw.AccountConfig("a", "t1", "/s", "u"))
+        s1 = rt.start_new_session(5, None)
+        s2 = rt.start_new_session(5, None)
+        self.assertEqual(rt.select_session(5, None, 1), s1)
+        self.assertEqual(len(rt.list_sessions(5, None)[0]), 2)
+        s3 = rt.start_new_session(5, None)
+        self.assertNotIn(s3, (s1, s2))
+        self.assertEqual(rt.list_sessions(5, None)[2], 3)
+
+    def test_replacing_the_bot_sets_its_old_state_aside(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            old = gw.AccountConfig("a", "111:old-token", "/s", "u")
+            g = self._gateway(tmp, [old])
+            g._bind_bot_identity(old)
+            g.store.note_processed("a", 7)
+            g._confirmed["a"] = g.offsets["a"] = 7
+            g._save_state()
+            g.store.close()
+
+            # Same bot, rotated token: nothing is reset.
+            g = self._gateway(tmp, [old])
+            g._bind_bot_identity(gw.AccountConfig("a", "111:new-token", "/s", "u"))
+            self.assertTrue(g.store.was_processed("a", 7))
+            self.assertEqual(g._confirmed["a"], 7)
+            g.store.close()
+
+            # Another bot: its update 7 is new, and polling starts from scratch.
+            g = self._gateway(tmp, [old])
+            g._bind_bot_identity(gw.AccountConfig("a", "222:other-bot", "/s", "u"))
+            self.assertFalse(g.store.was_processed("a", 7))
+            self.assertNotIn("a", g._confirmed)
+            g.store.close()
+            self.assertEqual(json.loads((Path(tmp) / "state.json").read_text())["bot_ids"], {"a": 222})
+
+    def test_retry_after_a_failed_chunk_resends_only_the_missing_chunks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            acc = gw.AccountConfig("a", "t1", "/s", "u")
+            g = self._gateway(tmp, [acc])
+            rt = self._rt(acc)
+            sent: list[str] = []
+            fail_at = {"n": 2}
+
+            async def send_message(chat_id, text, **kw):
+                if len(sent) + 1 == fail_at["n"]:
+                    fail_at["n"] = 0
+                    raise OSError("telegram rejected chunk two")
+                sent.append(text)
+                return {"message_id": len(sent)}
+            rt.tg.send_message = send_message
+            notifier = gw.TelegramNotifier(rt, 5, None, None, None, parse_mode="HTML")
+            body = "a" * (gw.TG_MAX_CHARS - 10) + "\n\n" + "b" * 50
+            self.assertEqual(len(gw.split_telegram_text(body)), 2)
+            ck = (g.store, "a", "m-1")
+            with self.assertRaises(OSError):
+                asyncio.run(notifier.publish(body, first=True, checkpoint=ck))
+            asyncio.run(notifier.publish(body, first=True, checkpoint=ck))
+            self.assertEqual(len(sent), 2)
+            self.assertTrue(sent[0].startswith("a") and sent[1].endswith("b"))
+            g.store.close()
+
+    def _save(self, g, rt, body: bytes):
+        async def download(_file_id, _limit):
+            return "x", body
+        rt.tg.download_file_by_id = download
+        att = {"file_id": "f", "file_name": "report.pdf", "mime_type": "application/pdf"}
+        return asyncio.run(g._save_attachment(rt, att))
+
+    def test_same_named_uploads_get_their_own_private_files(self) -> None:
+        own_group = grp.getgrgid(os.getgid()).gr_name
+        with tempfile.TemporaryDirectory() as tmp:
+            acc = gw.AccountConfig("a", "t1", "/s", "u", inbox_group=own_group)
+            g = self._gateway(tmp, [acc])
+            rt = self._rt(acc)
+            first, err1, _ = self._save(g, rt, b"from chat one")
+            second, err2, _ = self._save(g, rt, b"from chat two")
+            self.assertEqual((err1, err2), ("", ""))
+            self.assertNotEqual(first, second)
+            self.assertEqual(first.read_bytes(), b"from chat one")
+            self.assertEqual(oct(first.stat().st_mode & 0o777), "0o640")
+
+    def test_missing_inbox_group_refuses_the_upload(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            acc = gw.AccountConfig("a", "t1", "/s", "u", inbox_group="no-such-group-tgm")
+            g = self._gateway(tmp, [acc])
+            path, err, _ = self._save(g, self._rt(acc), b"secret")
+            self.assertIsNone(path)
+            self.assertIn("no-such-group-tgm", err)
+            self.assertFalse(any((Path(tmp) / "inbox").rglob("*report.pdf")))
 
 
 @unittest.skipUnless(hasattr(os, "setsid"), "needs POSIX")

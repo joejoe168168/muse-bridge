@@ -31,12 +31,21 @@ owner's setup:
 
 ## Status (2026-12-11)
 
-- **Commits:** 4 on top of upstream `22eb079`. **Not pushed, no GitHub fork,
+- **Commits:** 6 on top of upstream `22eb079`. **Not pushed, no GitHub fork,
   no PR.** `origin` is upstream; a fork would be public.
 - **Tests:** all automated suites pass, and the real install passes 47 checks
   in an Ubuntu 24.04 systemd container (`deploy/tests/container/run.sh`).
 - **Never exercised:** real Bluetooth pairing, a live Muse account, an install
   on the owner's server.
+- **Whole-repo review (GPT-6.2, 2026-12-11)** found ~30 issues in both
+  modes; the fixes are one commit on this branch. Still open, by choice:
+  - a crash between saving a turn and sending it to Muse still loses that
+    message (the user is told to resend); fixing it needs a resubmit path
+    in the restart code;
+  - all allowed users of one bot share its main Muse conversation unless
+    side chats are on. Intended for now: every allowed user is trusted;
+  - `chatonly_gadget` checks a path, then the SDK opens it. Only the
+    gateway can write the inbox, and it creates files with `O_EXCL|O_NOFOLLOW`.
 - **Known, accepted:**
   - While an account's gadget is asleep, `muse_delivery.ChatSubscription`
     keeps reconnecting and logs one warning a minute per account. This is
@@ -131,8 +140,8 @@ tokens), `/var/lib/musegadget-NAME` (pairing, `root 0700`),
 
 ```sh
 export TMPDIR=/tmp/somewhere-short          # AF_UNIX paths must stay < 108 chars
-python3 -m unittest discover -s tests                         # upstream root suite (39)
-(cd gadget-gateway && python3 -m unittest discover -s tests)  # gateway (47), incl. 3-bot e2e
+python3 -m unittest discover -s tests                         # upstream root suite (40)
+(cd gadget-gateway && python3 -m unittest discover -s tests)  # gateway (54), incl. 3-bot e2e
 python3 -m unittest discover -s deploy/tests                  # deploy (23; 5 skip without the SDK)
 deploy/tests/container/run.sh [--sdk-src DIR]                 # real install in Docker, 47 checks, ~1 min
 ```

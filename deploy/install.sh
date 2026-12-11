@@ -161,12 +161,12 @@ if [ "$(cat "$SDK_MARK" 2>/dev/null || true)" = "$SDK_COMMIT" ]; then
 elif [ -n "$SDK_SRC" ]; then
     export_sdk "$(cd "$SDK_SRC" && pwd -P)"
 else
-    tmp_clone="$(mktemp -d)"
-    trap 'rm -rf "$tmp_clone"' EXIT
     if [ "$DRY_RUN" = 1 ]; then
-        printf '+ git clone --filter=blob:none %s %s\n' "$SDK_REPO" "$tmp_clone"
-        printf '+ git -C %s archive %s | tar -x -C %s\n' "$tmp_clone" "$SDK_COMMIT" "$SDK_DEST"
+        printf '+ git clone --filter=blob:none %s TEMPDIR\n' "$SDK_REPO"
+        printf '+ git -C TEMPDIR archive %s | tar -x -C %s\n' "$SDK_COMMIT" "$SDK_DEST"
     else
+        tmp_clone="$(mktemp -d)"
+        trap 'rm -rf "$tmp_clone"' EXIT
         git clone --quiet --filter=blob:none --no-checkout "$SDK_REPO" "$tmp_clone"
         export_sdk "$tmp_clone"
     fi

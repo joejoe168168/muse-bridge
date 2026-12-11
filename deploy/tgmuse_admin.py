@@ -177,6 +177,11 @@ def import_pairing(src: Path, state_dir: Path, force: bool = False, write: bool 
         raise AdminError("identity.json has no device identity (\"mac\")")
     if not isinstance(pairing, dict) or not pairing:
         raise AdminError("pairing.json is empty: this device was never paired")
+    # Same rule as the pinned SDK's config.pairing_problem(), which otherwise
+    # refuses to start the gadget only after the account has been created.
+    if not all(isinstance(pairing.get(k), str) and pairing[k].strip()
+               for k in ("access_token", "refresh_token")):
+        raise AdminError("pairing.json lacks the device tokens: pairing did not finish; pair again")
     token = files["sdk_token"].decode("utf-8", "replace").strip()
     if not SDK_TOKEN_RE.fullmatch(token):
         raise AdminError("sdk_token is not a valid SDK token from gadgets.muse.ai")

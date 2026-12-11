@@ -244,6 +244,36 @@ class ReplyPersistenceTest(unittest.TestCase):
             self.assertFalse(store.was_delivered("t", "m-1"))
             store.close()
 
+    def test_sent_partials_do_not_hide_a_pending_reply(self) -> None:
+        """A page of fully sent partials ahead of a pending reply must not starve it."""
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            store = TaskStore(str(Path(tmp) / "t.sqlite3"))
+            turn_id = store.create_turn(
+                account="t", session_id=None, session_key="1",
+                chat_id=1, thread_id=None, user_tg_msg_id=1,
+            )
+            for i in range(5):
+                store.save_reply("t", turn_id, Reply(f"p-{i}", "已发", "", False, True))
+                store.note_partial_sent("t", f"p-{i}", "已发")
+            store.save_reply("t", turn_id, Reply("late", "没发出去", "", True, True))
+            store.update(turn_id, status="finished")
+            rows = store.undelivered_replies(limit=3)
+            self.assertEqual([r["muse_msg_id"] for r in rows], ["late"])
+            store.close()
+
+    def test_one_verdict_per_approval_card(self) -> None:
+        """Two taps on one card (two users, or a double tap) yield one verdict."""
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            store = TaskStore(str(Path(tmp) / "t.sqlite3"))
+            self.assertTrue(store.note_callback("t", "cq-a", "ap-1", "approve"))
+            self.assertFalse(store.note_callback("t", "cq-b", "ap-1", "deny"))
+            self.assertTrue(store.note_callback("t", "cq-c", "ap-2", "deny"))
+            self.assertEqual(
+                [(c["callback_query_id"], c["verdict"]) for c in store.pending_callbacks()],
+                [("cq-a", "approve"), ("cq-c", "deny")],
+            )
+            store.close()
+
     def test_partial_prefix_coordinate_matches_raw_text(self) -> None:
         """P0-3: sent_prefix is stored in raw-text coordinates; a body that no
         longer starts with the sent prefix resets it instead of mis-slicing."""

@@ -78,12 +78,22 @@ fi
 if [ -n "$PAIRING" ] && [ ! -e "$PAIRING" ]; then
     die "$PAIRING does not exist"
 fi
+for id in "${ALLOW[@]}"; do
+    [[ "$id" =~ ^[0-9]{1,20}$ ]] || die "--allow-user $id is not a numeric Telegram user ID"
+done
+if [ "$ONLY" = 1 ] && [ "${#ALLOW[@]}" -eq 0 ]; then
+    die "--only needs at least one --allow-user, or the bot would answer nobody"
+fi
 if [ "$DRY_RUN" = 0 ]; then
     [ "$(id -u)" -eq 0 ] || die "run as root (sudo $0 ...), or add --dry-run to preview"
     if ! id -u "$GW_USER" >/dev/null 2>&1 || [ ! -f "$CONF" ] \
             || [ ! -f /etc/systemd/system/musegadget@.service ]; then
         die "run deploy/install.sh first"
     fi
+    # One add at a time: two adds that validate against the same config would
+    # each replace it, and the last one would silently drop the other's bot.
+    exec 9>/run/tg-muse-add-account.lock
+    flock -n 9 || die "another add-account.sh is running; try again when it has finished"
 fi
 
 RUN_AS="muse-$NAME"
@@ -149,6 +159,7 @@ else
 fi
 token=""
 
+probe_failed=0
 if [ -n "$PAIRING" ] && [ "$TEST" = 1 ]; then
     say "Checking that musegadget@$NAME reaches Muse"
     run systemctl start "musegadget@$NAME.service"
@@ -157,6 +168,7 @@ if [ -n "$PAIRING" ] && [ "$TEST" = 1 ]; then
             echo "    connected to Muse: $muse"
         else
             echo "    not connected; see: journalctl -u musegadget@$NAME -n 50" >&2
+            probe_failed=1
         fi
     fi
     run systemctl stop "musegadget@$NAME.service"
@@ -165,6 +177,15 @@ fi
 say "Restarting the gateway if it is running"
 run systemctl try-restart tg-muse-gateway.service
 run python3 -E -s "$PREFIX/gadget-gateway/tg_muse_ondemand_gateway.py" --config "$CONF" --check
+
+if [ "$probe_failed" = 1 ]; then
+    cat >&2 <<EOF
+
+The bot was added, but musegadget@$NAME did not reach Muse, so it can't answer yet.
+Check the pairing (journalctl -u musegadget@$NAME -n 50), then rerun with --replace.
+EOF
+    exit 3
+fi
 
 cat <<EOF
 
