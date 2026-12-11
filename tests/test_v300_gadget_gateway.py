@@ -18,6 +18,11 @@ CONFIG_TPL = REPO_ROOT / "gadget-gateway" / "config.template.json"
 
 
 def _load_gw_module():
+    # The gateway imports its sibling modules (muse_delivery, muse_turn_driver)
+    # by name, exactly as it does when systemd runs the script directly.
+    gw_dir = str(GW_SCRIPT.parent)
+    if gw_dir not in sys.path:
+        sys.path.insert(0, gw_dir)
     spec = importlib.util.spec_from_file_location("tg_muse_ondemand_gateway_test", GW_SCRIPT)
     mod = importlib.util.module_from_spec(spec)
     sys.modules["tg_muse_ondemand_gateway_test"] = mod
@@ -92,6 +97,15 @@ class TestV300GadgetGateway(unittest.TestCase):
             self.assertTrue(ch.count("```") % 2 == 0, f"Unbalanced code fence in chunk: {ch[:80]}")
 
     def test_e2e_wake_send_sleep_and_group_ambient_and_hook(self):
+        # v3.1 protocol: send (ACK only) + subscribe_chat for the answer. The fake
+        # gadget speaks it; settle timers are shortened so the turn ends quickly.
+        sys.path.insert(0, str(REPO_ROOT / "gadget-gateway" / "tests"))
+        from fake_backends import FakeGadget
+        import functools
+
+        real_driver = self.gw.TurnDriver
+        self.gw.TurnDriver = functools.partial(real_driver, linger_sec=0.2, post_terminal_quiet_sec=0.5)
+
         async def _run():
             with tempfile.TemporaryDirectory() as td:
                 sock_dir = Path(td) / "musegadget-demo"
@@ -105,22 +119,8 @@ class TestV300GadgetGateway(unittest.TestCase):
                     f"open({str(hook_out)!r}, 'a', encoding='utf-8').write(sys.stdin.read().strip() + '\\n')\n",
                     encoding="utf-8",
                 )
-
-                received_messages = []
-
-                async def handle(reader, writer):
-                    line = await reader.readline()
-                    req = json.loads(line.decode("utf-8"))
-                    if req.get("op") == "muse_name":
-                        resp = {"ok": True, "muse_name": "DemoMuse"} if marker.exists() else {"ok": False, "error": "not connected"}
-                    else:
-                        received_messages.append(req)
-                        resp = {"ok": True, "reply": "**Done** from Muse"}
-                    writer.write(json.dumps(resp).encode("utf-8") + b"\n")
-                    await writer.drain()
-                    writer.close()
-
-                server = await asyncio.start_unix_server(handle, str(sock_file))
+                gadget = FakeGadget(str(sock_file), muse_name="DemoMuse", reply_text="**Done** from Muse",
+                                    ready=marker.exists)
                 try:
                     acc = self.gw.AccountConfig(
                         name="demo",
@@ -140,6 +140,7 @@ class TestV300GadgetGateway(unittest.TestCase):
                         allowed_chat_ids=set(),
                         accounts=[acc],
                         state_file=str(Path(td) / "state.json"),
+                        turn_db=str(Path(td) / "turns.sqlite3"),
                         on_record_script=str(hook_script),
                     )
                     gw_inst = self.gw.Gateway(gcfg)
@@ -147,12 +148,13 @@ class TestV300GadgetGateway(unittest.TestCase):
                     sent_tg = []
 
                     class FakeTG(self.gw.TelegramClient):
-                        async def send_chat_action(self, chat_id, action="typing", thread_id=None):
-                            pass
-
-                        async def send_message(self, chat_id, text, reply_to_message_id=None, thread_id=None, parse_mode=None):
-                            sent_tg.append({"chat_id": chat_id, "text": text, "parse_mode": parse_mode, "thread_id": thread_id})
-                            return {"message_id": 99}
+                        async def call(self, method, payload=None, timeout=20.0):
+                            if method == "sendMessage":
+                                sent_tg.append({"chat_id": payload["chat_id"], "text": payload["text"],
+                                                "parse_mode": payload.get("parse_mode"),
+                                                "thread_id": payload.get("message_thread_id")})
+                                return {"message_id": 90 + len(sent_tg)}
+                            return True
 
                     rt = self.gw.AccountRuntime(
                         cfg=acc,
@@ -161,12 +163,15 @@ class TestV300GadgetGateway(unittest.TestCase):
                         bot_username="demo_muse_bot",
                         bot_id=777,
                     )
+                    rt.hub = self.gw.SubscriptionHub(
+                        account=acc.name, socket_path=rt.sock.socket_path, store=gw_inst.store,
+                    )
 
                     # 1. Unauthorized message -> DROP (no wake)
                     await gw_inst._process_message(
                         rt, {"message_id": 1, "from": {"id": 9999}, "chat": {"id": -1001, "type": "supergroup"}, "text": "@demo_muse_bot hi"}
                     )
-                    self.assertEqual(len(received_messages), 0)
+                    self.assertEqual(gadget.received(), [])
                     self.assertFalse(marker.exists())
 
                     # 2. Authorized group ambient message -> buffered, 0 wake
@@ -180,7 +185,7 @@ class TestV300GadgetGateway(unittest.TestCase):
                             "text": "we should deploy tonight",
                         },
                     )
-                    self.assertEqual(len(received_messages), 0)
+                    self.assertEqual(gadget.received(), [])
                     self.assertFalse(marker.exists())
 
                     # 3. Authorized group @mention -> wakes Muse with ambient context + fires on_record_script
@@ -194,16 +199,18 @@ class TestV300GadgetGateway(unittest.TestCase):
                             "text": "@demo_muse_bot summarize this",
                         },
                     )
-                    await asyncio.sleep(0.2)  # let background hook subprocess finish
+                    await asyncio.sleep(0.3)  # let background hook subprocess finish
 
                     self.assertTrue(marker.exists())
-                    self.assertEqual(len(received_messages), 1)
-                    self.assertIn("we should deploy tonight", received_messages[0]["message"])
-                    self.assertIn("summarize this", received_messages[0]["message"])
-                    self.assertEqual(received_messages[0]["session_id"], self.gw.make_session_id(-1001, 5, 0))
-                    self.assertEqual(len(sent_tg), 1)
-                    self.assertEqual(sent_tg[0]["parse_mode"], "HTML")
-                    self.assertIn("<b>Done</b>", sent_tg[0]["text"])
+                    received = gadget.received()
+                    self.assertEqual(len(received), 1)
+                    self.assertIn("we should deploy tonight", received[0])
+                    self.assertIn("summarize this", received[0])
+                    self.assertEqual(gadget.messages[0]["session_id"], self.gw.make_session_id(-1001, 5, 0))
+                    bodies = [m for m in sent_tg if "Done" in m["text"]]
+                    self.assertEqual(len(bodies), 1)
+                    self.assertEqual(bodies[0]["parse_mode"], "HTML")
+                    self.assertIn("<b>Done</b>", bodies[0]["text"])
 
                     hook_lines = hook_out.read_text(encoding="utf-8").strip().splitlines()
                     self.assertEqual(len(hook_lines), 2)
@@ -214,11 +221,21 @@ class TestV300GadgetGateway(unittest.TestCase):
                     stopped = await rt.sleep_now("test")
                     self.assertTrue(stopped)
                     self.assertFalse(marker.exists())
+                    await rt.hub.shutdown()
+                    # Late-reply tails outlive the turn by design; stop them before
+                    # the ledger closes so they don't log into a closed database.
+                    pending = [t for t in asyncio.all_tasks() if t is not asyncio.current_task()]
+                    for task in pending:
+                        task.cancel()
+                    await asyncio.gather(*pending, return_exceptions=True)
+                    gw_inst.store.close()
                 finally:
-                    server.close()
-                    await server.wait_closed()
+                    gadget.close()
 
-        asyncio.run(_run())
+        try:
+            asyncio.run(_run())
+        finally:
+            self.gw.TurnDriver = real_driver
 
     def test_vps_dynamic_credentials_shim_fail_loud(self):
         # Simulate fresh VPS without Muse's sandbox dynamic_credentials module
@@ -243,8 +260,10 @@ class TestV304FileInbox(unittest.TestCase):
         cls.gw = _load_gw_module()
 
     def _gateway(self, inbox_dir):
+        state_dir = Path(inbox_dir).parent
         cfg = self.gw.GatewayConfig(
-            allowed_user_ids={1}, allowed_chat_ids=set(), accounts=[], inbox_dir=inbox_dir
+            allowed_user_ids={1}, allowed_chat_ids=set(), accounts=[], inbox_dir=inbox_dir,
+            state_file=str(state_dir / "state.json"), turn_db=str(state_dir / "turns.sqlite3"),
         )
         return self.gw.Gateway(cfg)
 
