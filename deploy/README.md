@@ -148,8 +148,21 @@ The config is `/etc/tg-muse-gateway/config.json`. Edit it with
 - An account's `allowed_user_ids`: extra people for that bot only.
 - An account's `"inherit_global_allowlist": false`: that bot ignores the
   owners and answers only its own list.
-- `allowed_chat_ids`: group chats (negative IDs) where the bot answers
-  @mentions from anyone in the group. Leave it empty unless you need it.
+- Group messages require both the sender and the group (negative ID in
+  `allowed_chat_ids`) to be explicitly allowed. Leave the group list empty unless needed.
+- Side chats are the default. Only an owner in their private Telegram chat can
+  use `/main`, `/use 0` or `/sleep`. Specify per-account `owner_user_ids` (a subset
+  of that account's allowed users) when ownership is not the single inherited
+  global user. Legacy main-session preferences cannot send group or collaborator
+  messages to the account's main chat. Group replies also require a confirmed
+  link to the original Muse request. Older unverified group replies are not
+  replayed after upgrading.
+- Review approvals in Muse. Mode 2 Telegram approvals are off by default because
+  legacy cards do not bind a decision to the exact action and session. Existing
+  queued decisions will not be replayed unless legacy forwarding is explicitly
+  enabled; review them in Muse instead.
+- Replacing a bot token preserves unspecified per-account settings. Set
+  `inbox_group` if the separate gadget user must read non-inline attachments.
 
 The gateway won't start if any bot would answer nobody, if an ID isn't a
 number, or if two accounts share a bot token. To see the effective lists

@@ -76,7 +76,7 @@ Send it text, photos or files. A 👀 reaction means the message arrived, a stat
 | `/status` | Whether the account is awake, and when it will sleep |
 | `/new` | Start a side chat, separate from the main Muse conversation |
 | `/sessions`, `/use <n>`, `/rename <n> <name>` | List, switch to and name side chats |
-| `/main` | Go back to the main conversation |
+| `/main` | Go back to the main conversation (owner, private chat only) |
 | `/sleep` | Put the account to sleep now |
 
 **Files** up to 20 MiB are saved in that bot's private inbox on the server, and Muse reads them from there. **In groups** a bot answers only when mentioned or replied to; other messages are kept briefly as context, without waking Muse. **Approval buttons** that Muse sends work for allowed users only, and only the first tap on a card counts.

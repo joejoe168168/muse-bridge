@@ -38,7 +38,7 @@ DEFAULTS = {
     "idle_timeout_sec": 600,
     "wake_timeout_sec": 600,
     "reply_timeout_sec": 300,
-    "use_side_chat": False,
+    "use_side_chat": True,
     "notify_on_wake": True,
     "parse_mode": "HTML",
     "ambient_max": 30,
@@ -219,13 +219,16 @@ def add_account(path: Path, name: str, token: str, allow_users: list[int], only:
         if other.get("bot_token") == token:
             raise AdminError(f"that bot token is already used by account {other.get('name')!r}; "
                              "every Muse account needs its own bot")
-    entry = {
+    previous = next((item for item in accounts if item.get("name") == name), None)
+    entry = dict(previous) if previous is not None else {
         "name": name,
-        "bot_token": token,
         "socket_path": f"/run/musegadget-{name}/musegadget.sock",
         "systemd_unit": f"musegadget@{name}.service",
-        "inbox_group": inbox_group or f"muse-{name}",
+        "inbox_group": f"muse-{name}",
     }
+    entry["bot_token"] = token
+    if inbox_group is not None:
+        entry["inbox_group"] = inbox_group
     if allow_users:
         entry["allowed_user_ids"] = allow_users
     if only:

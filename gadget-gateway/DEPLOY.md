@@ -118,7 +118,7 @@ Muse 侧可用的原生命令（见 SDK `executor.py`）：
 
 - **内置 `dynamic_credentials` 惰性垫片**：在 VPS 脱离 Muse 沙箱运行时自动注入只读占位模块，确保 `telegram_bot.py` 的 Markdown→HTML 渲染与代码块防劈断开箱生效，启动日志显式打印 `HTML renderer: enabled`。
 - **`wake_timeout_sec` 默认 `180` 秒**（v3.0.5 由 90 提到）：SDK 遇云端 502 的退避阶梯是 2/4/8/16/32/60 秒，走完一轮约 122 秒；90 秒会在 60 秒那档重试前就判超时，180 秒可覆盖完整一轮。注意该值必须写在 `defaults` 段，放在顶层会被忽略。
-- **`use_side_chat` 默认 `false`**：默认走 Muse 主对话，规避官方 `service.py` 在自定义 Side Chat 遇到后端 HTTP 400 时不自动重建的问题（仍可在 Telegram 内手动发 `/new` 切换 Side Chat）。
+- **`use_side_chat` 默认 `true`**：默认使用侧会话。群聊必须同时允许群组和发送者；只有账户所有者在自己的私聊中能执行 `/main`、`/use 0` 或 `/sleep`。若侧会话连不上，不会自动改用账户主对话。
 - **标准 UUIDv5 `session_id`（v3.0.5 根治 `/new` HTTP 400）**：`make_session_id()` 改为生成确定性 RFC 4122 UUIDv5，满足 Muse 后端 UUID 校验，`/new` 触发后端返回 404 后由官方 `service.py` 自动创建全新 Side Chat。
 
 ---

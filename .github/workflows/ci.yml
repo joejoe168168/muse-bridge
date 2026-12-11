@@ -24,7 +24,10 @@ jobs:
         run: python3 -m unittest discover -s tests -v
       - name: Run gadget-gateway test suite
         working-directory: gadget-gateway
-        run: python3 -m unittest discover -s tests -v
+        run: |
+          python3 -m unittest discover -s tests -v
+          python3 tests/test_turn_driver.py
+          python3 tests/test_socket_io.py
       - name: Install the pinned Muse Gadget SDK into a venv
         run: |
           git clone --quiet --filter=blob:none https://github.com/facebookincubator/muse-gadget-sdk "$RUNNER_TEMP/sdk"

@@ -127,8 +127,9 @@ class TurnView:
     by parent binding, exactly like ``MuseTurn._message`` does.
     """
 
-    def __init__(self, session_id: str | None) -> None:
+    def __init__(self, session_id: str | None, *, require_reply_link: bool = False) -> None:
         self.session_id = session_id
+        self.require_reply_link = require_reply_link
         self.user_ids: set[str] = set()
         self.acknowledged = False
         self.pending: list[dict[str, Any]] = []
@@ -303,7 +304,7 @@ class TurnView:
             if name == "agent.status":
                 self.activity_code = activity if activity in ACTIVITY_CODES else "other"
                 text = payload.get("activity_text")
-                if isinstance(text, str) and text.strip():
+                if isinstance(text, str) and text.strip() and (bound_to_us or not self.require_reply_link):
                     self.activity_text = strip_controls(text)[:400]
                     out.append(("activity", self.activity_text))
         elif isinstance(status, str):
@@ -323,7 +324,7 @@ class TurnView:
         if parent and not self._linked(parent):
             return []
         if reply is None:
-            if parent is None and not self.only_turn_on_session:
+            if parent is None and (self.require_reply_link or not self.only_turn_on_session):
                 return []
             if len(self.replies) >= MAX_REPLIES_PER_TURN:
                 raise ValueError("Muse returned too many messages for one request")
@@ -529,6 +530,10 @@ class TaskStore:
         cols = {row[1] for row in self._db.execute("PRAGMA table_info(turns)")}
         if "task_id" not in cols:
             self._db.execute("ALTER TABLE turns ADD COLUMN task_id TEXT")
+        if "verified_group_routing" not in cols:
+            self._db.execute(
+                "ALTER TABLE turns ADD COLUMN verified_group_routing INTEGER NOT NULL DEFAULT 0"
+            )
         self._db.execute(
             "CREATE INDEX IF NOT EXISTS idx_turns_dedup"
             " ON turns(account, chat_id, user_tg_msg_id)"
@@ -575,6 +580,7 @@ class TaskStore:
         thread_id: int | None,
         user_tg_msg_id: int | None,
         callback_claim: tuple[str, str] | None = None,
+        verified_group_routing: bool = False,
     ) -> str:
         turn_id = uuid.uuid4().hex
         now = time.time()
@@ -591,10 +597,10 @@ class TaskStore:
                     raise StaleCallbackClaim()
             self._db.execute(
                 "INSERT INTO turns (turn_id, account, session_id, session_key, chat_id,"
-                " thread_id, user_tg_msg_id, created_at, updated_at)"
-                " VALUES (?,?,?,?,?,?,?,?,?)",
+                " thread_id, user_tg_msg_id, created_at, updated_at, verified_group_routing)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?)",
                 (turn_id, account, session_id, session_key, chat_id, thread_id,
-                 user_tg_msg_id, now, now),
+                 user_tg_msg_id, now, now, int(verified_group_routing)),
             )
         return turn_id
 
@@ -1049,6 +1055,7 @@ class TaskStore:
                 " t.chat_id, t.thread_id, t.meta, t.session_id"
                 " FROM turn_replies r JOIN turns t ON t.turn_id = r.turn_id"
                 f" WHERE r.text <> '' AND t.status IN ({marks})"
+                " AND (t.chat_id >= 0 OR t.verified_group_routing = 1)"
                 " AND NOT EXISTS (SELECT 1 FROM delivered_messages d"
                 "  WHERE d.account = r.account AND d.muse_msg_id = r.muse_msg_id)"
                 " ORDER BY r.updated_at ASC",

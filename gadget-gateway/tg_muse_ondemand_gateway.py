@@ -134,7 +134,7 @@ class AccountConfig:
     idle_timeout_sec: int = 600
     wake_timeout_sec: int = DEFAULT_WAKE_TIMEOUT_SEC
     reply_timeout_sec: int = 300
-    use_side_chat: bool = False
+    use_side_chat: bool = True
     notify_on_wake: bool = True
     parse_mode: str = "HTML"
     ambient_max: int = DEFAULT_AMBIENT_MAX
@@ -156,6 +156,9 @@ class AccountConfig:
     inbox_group: str | None = None
     # 👀 when a message is handed to Muse, 👌 when the reply is delivered.
     reactions: bool = True
+    owner_user_ids: set[int] = field(default_factory=set)
+    # No verifiable card/action/session binding exists in the legacy protocol.
+    allow_legacy_telegram_approvals: bool = False
 
     def get_start_cmd(self) -> list[str]:
         return self.start_cmd or ["systemctl", "start", self.systemd_unit]
@@ -317,8 +320,9 @@ def load_config(path: str | Path) -> GatewayConfig:
                         int(item.get("reply_timeout_sec", defaults.get("reply_timeout_sec", 300))),
                     ),
                 ),
-                use_side_chat=bool(
-                    item.get("use_side_chat", defaults.get("use_side_chat", False))
+                use_side_chat=_parse_bool(
+                    item.get("use_side_chat", defaults.get("use_side_chat")),
+                    True, "use_side_chat", where,
                 ),
                 notify_on_wake=bool(
                     item.get("notify_on_wake", defaults.get("notify_on_wake", True))
@@ -346,12 +350,19 @@ def load_config(path: str | Path) -> GatewayConfig:
                 ),
                 inbox_group=(str(item["inbox_group"]) if item.get("inbox_group") else None),
                 reactions=bool(item.get("reactions", defaults.get("reactions", True))),
+                owner_user_ids=_parse_id_list(item.get("owner_user_ids"), "owner_user_ids", where),
+                allow_legacy_telegram_approvals=_parse_bool(
+                    item.get("allow_legacy_telegram_approvals"), False,
+                    "allow_legacy_telegram_approvals", where,
+                ),
             )
         )
     if not accounts:
         raise ValueError("No accounts configured in config file.")
     seen_names: set[str] = set()
     seen_tokens: dict[str, str] = {}
+    sockets: set[str] = set()
+    units: set[str] = set()
     for acc in accounts:
         if acc.name in seen_names:
             raise ValueError(f"Duplicate account name {acc.name!r}: names key the saved state.")
@@ -362,15 +373,22 @@ def load_config(path: str | Path) -> GatewayConfig:
                 "two pollers on one bot make Telegram return 409 Conflict. Use one bot per account."
             )
         seen_tokens[acc.bot_token] = acc.name
+        socket_key = os.path.normcase(os.path.realpath(resolve_socket_path(acc.socket_path)))
+        if socket_key in sockets or acc.systemd_unit in units:
+            raise ValueError(f"Account {acc.name!r} must have its own gadget socket and systemd unit.")
+        sockets.add(socket_key)
+        units.add(acc.systemd_unit)
     for acc in accounts:
         users = set(acc.allowed_user_ids)
         chats = set(acc.allowed_chat_ids)
         if acc.inherit_global_allowlist:
             users |= allowed_users
             chats |= allowed_chats
-        if not users and not chats:
+        if not acc.owner_user_ids <= users:
+            raise ValueError(f"Account {acc.name!r}: owner_user_ids must also be allowed users.")
+        if not users:
             raise ValueError(
-                f"Fail-Closed: account {acc.name!r} has no authorized Telegram user or chat ID; "
+                f"Fail-Closed: account {acc.name!r} has no authorized Telegram user; "
                 "set allowed_user_ids globally or on the account."
             )
     on_record = hooks.get("on_record_script") or raw.get("on_record_script")
@@ -767,11 +785,12 @@ class AccountRuntime:
         except (TypeError, ValueError, OSError):
             return "时间未知"
 
-    def resolve_session_id(self, chat_id: int, thread_id: int | None) -> str | None:
+    def resolve_session_id(self, chat_id: int, thread_id: int | None, *,
+                           allow_main: bool = True) -> str | None:
         key = self._chat_key(chat_id, thread_id)
         pref = self.chat_sessions.get(key)
         mode = pref.get("mode") if pref else ("side" if self.cfg.use_side_chat else "main")
-        if mode == "main":
+        if mode == "main" and allow_main:
             return None
         epoch = int(pref.get("epoch", 0)) if pref else 0
         return make_session_id(chat_id, thread_id, epoch)
@@ -1233,15 +1252,34 @@ class Gateway:
             return False
 
     def _is_authorized(self, rt: AccountRuntime, msg: dict[str, Any]) -> bool:
-        """Whether this bot may act on the message (its own and, unless opted out, the global lists)."""
+        """Authorize a known sender; groups also need their own explicit grant."""
         users, chats = effective_allowlist(self.cfg, rt.cfg)
-        user_id = msg.get("from", {}).get("id")
-        chat_id = msg.get("chat", {}).get("id")
-        if user_id is not None and int(user_id) in users:
-            return True
-        if chat_id is not None and int(chat_id) in chats:
-            return True
-        return False
+        chat = msg.get("chat") or {}
+        sender = msg.get("from") or {}
+        try:
+            user_id, chat_id = int(sender["id"]), int(chat["id"])
+        except (KeyError, TypeError, ValueError):
+            return False
+        if user_id not in users or sender.get("is_bot"):
+            return False
+        if chat.get("type") in ("group", "supergroup"):
+            return chat_id in chats
+        # Internal replay can omit Telegram's type. A matching positive
+        # user/chat ID still uniquely identifies that user's private dialog.
+        return chat.get("type") in (None, "private") and user_id == chat_id and chat_id > 0
+
+    def _is_owner_dm(self, rt: AccountRuntime, msg: dict[str, Any]) -> bool:
+        if not self._is_authorized(rt, msg):
+            return False
+        chat, sender = msg["chat"], msg["from"]
+        if chat.get("type") not in (None, "private"):
+            return False
+        owners = rt.cfg.owner_user_ids
+        # Retain the established single-owner setup, never promote a per-bot
+        # collaborator or guess which person owns a multi-user deployment.
+        if not owners and rt.cfg.inherit_global_allowlist and len(self.cfg.allowed_user_ids) == 1:
+            owners = self.cfg.allowed_user_ids
+        return int(sender["id"]) in owners
 
     def _is_authorized_callback(self, rt: AccountRuntime, cq: dict[str, Any]) -> bool:
         """Approval taps are stricter than messages: only allowed *users* may decide.
@@ -1418,9 +1456,9 @@ class Gateway:
             os.chmod(folder, 0o750)
         else:
             try:
-                os.chmod(folder, 0o755)
+                os.chmod(folder, 0o700)
             except OSError as exc:
-                log.warning("[%s] could not set inbox permissions: %s", rt.cfg.name, exc)
+                raise OSError("could not set private inbox permissions") from exc
         return folder
 
     def _prune_inbox(self) -> None:
@@ -1550,7 +1588,7 @@ class Gateway:
                     os.fchown(fh.fileno(), -1, gid)
                     os.fchmod(fh.fileno(), 0o640)
                 else:
-                    os.fchmod(fh.fileno(), 0o644)
+                    os.fchmod(fh.fileno(), 0o600)
                 fh.write(data)
         except OSError as exc:
             if created:
@@ -1835,10 +1873,30 @@ class Gateway:
             self._confirm_update(rt.cfg.name, upd_id)
             return
 
+        allow_main = self._is_owner_dm(rt, msg)
         if raw_text.startswith("/"):
-            if await self._handle_command(rt, raw_text, chat_id, thread_id, msg_id):
+            command, _, target = raw_text.split()[0].lower().partition("@")
+            if target and target != rt.bot_username.lower():
                 self._confirm_update(rt.cfg.name, upd_id)
                 return
+            args = raw_text.split()
+            main_alias = (command in ("/use", "/switch") and len(args) > 1
+                          and args[1].isdigit() and not args[1].strip("0"))
+            if (command in ("/main", "/sleep") or main_alias) and not allow_main:
+                await rt.tg.send_message(
+                    chat_id, "This command is available only to the owner in a private chat.",
+                    reply_to_message_id=reply_to, thread_id=thread_id,
+                )
+                self._confirm_update(rt.cfg.name, upd_id)
+                return
+            async with rt.get_chat_lock(chat_id, thread_id):
+                if await self._handle_command(rt, raw_text, chat_id, thread_id, msg_id):
+                    self._confirm_update(rt.cfg.name, upd_id)
+                    return
+
+        # Capture the destination before any wake/download I/O. Session-changing
+        # commands are serialized with active turns, not read again mid-turn.
+        session_id = rt.resolve_session_id(chat_id, thread_id, allow_main=allow_main)
 
         # Internal approval receipts must never be consumed as group ambient
         # context; they are a direct verdict destined for Muse.
@@ -1964,7 +2022,6 @@ class Gateway:
                     ctx_lines = "\n".join(f"- {it['sender']}: {it['text']}" for it in ambient_items)
                     outbound_text = f"[群聊近期上下文]\n{ctx_lines}\n\n[当前向你提问]\n{outbound_text}"
 
-                session_id = rt.resolve_session_id(chat_id, thread_id)
                 session_lock = self.get_session_lock(rt.cfg.name, session_id)
                 if session_lock.locked():
                     await rt.tg.send_message(
@@ -2001,11 +2058,11 @@ class Gateway:
                         thread_id=thread_id,
                         user_tg_msg_id=dedup_id,
                         callback_claim=callback_claim,
+                        verified_group_routing=chat_id < 0,
                     )
-                    # The request is now on disk: a crash from here on is handled
-                    # by _resume_open_turns(), so Telegram may forget the update.
-                    self._confirm_update(rt.cfg.name, upd_id)
-                    view = TurnView(session_id)
+                    # The ledger contains the turn identity, not its full input.
+                    # Hold the ingress offset until submission is classified.
+                    view = TurnView(session_id, require_reply_link=chat_id < 0)
                     notifier = TelegramNotifier(
                         rt, chat_id, thread_id, reply_to, wake_notice_id,
                         parse_mode=rt.cfg.parse_mode,
@@ -2032,6 +2089,7 @@ class Gateway:
                             image=image_payload,
                             ready_timeout=float(rt.cfg.wake_timeout_sec),
                         )
+                        self._confirm_update(rt.cfg.name, upd_id)
                         if ok:
                             self.store.update(
                                 turn_id,
@@ -2145,6 +2203,12 @@ class Gateway:
             log.info("[%s] ignore unrecognized callback data: %s", rt.cfg.name, data[:60])
             if cq_id:
                 await rt.tg.answer_callback_query(cq_id, "未知按钮")
+            self._confirm_update(rt.cfg.name, upd_id)
+            return
+
+        if not rt.cfg.allow_legacy_telegram_approvals:
+            if cq_id:
+                await rt.tg.answer_callback_query(cq_id, "Open Muse to review this approval.")
             self._confirm_update(rt.cfg.name, upd_id)
             return
 
@@ -2329,6 +2393,9 @@ class Gateway:
             except asyncio.TimeoutError:
                 pass
             now = time.monotonic()
+            # Periodically expire files even when no new uploads arrive.
+            if not any(rt.in_flight or self.store.count_open(rt.cfg.name) for rt in self.runtimes):
+                self._prune_inbox()
             for rt in self.runtimes:
                 if rt.in_flight > 0:
                     continue
@@ -2357,6 +2424,11 @@ class Gateway:
         for row in self.store.open_turns():
             if row["account"] not in by_name:
                 continue
+            if (row.get("chat_id") or 0) < 0 and not row.get("verified_group_routing"):
+                # Never reattach a pre-upgrade group turn which may have used a
+                # shared main conversation and accepted uncorrelated replies.
+                self.store.recover_turn_status(row, "abandoned")
+                continue
             outcome = submit_outcome(row["submit_state"], row["status"])
             if outcome == "acked":
                 if by_name[row["account"]].hub is not None and self.store.recover_turn_status(row, "resumed"):
@@ -2380,7 +2452,7 @@ class Gateway:
                 status_msg_id = meta.get("status_msg_id")
             except Exception:
                 pass
-            view = TurnView(row.get("session_id"))
+            view = TurnView(row.get("session_id"), require_reply_link=(chat_id or 0) < 0)
             notifier = TelegramNotifier(
                 rt, chat_id, thread_id, None, status_msg_id, parse_mode=rt.cfg.parse_mode
             )
@@ -2409,10 +2481,8 @@ class Gateway:
             log.warning("startup callback sweep failed", exc_info=True)
         await self._redeliver_pending()
         for row in unknown:
-            # The offset was confirmed when the turn row was written, so Telegram
-            # will not resend this update. If the crash came before Muse
-            # acknowledged it, the request is gone: say so instead of staying
-            # silent. Resubmitting would risk running the task twice.
+            # The outbound operation may already have happened. Even if
+            # Telegram repeats the update, dedup prevents automatic resubmission.
             rt = by_name.get(row.get("account"))
             try:
                 meta = json.loads(row.get("meta") or "{}")
@@ -2426,7 +2496,7 @@ class Gateway:
                 try:
                     await rt.tg.send_message(
                         int(row["chat_id"]),
-                        "⚠️ 网关重启时上一条消息还没确认送达 Muse，可能已经丢了，请重新发一次。",
+                        "⚠️ 网关重启时无法确认上一条请求是否已送达。请先在 Muse 核对，避免重复执行。",
                         thread_id=row.get("thread_id"),
                     )
                 except Exception as exc:
@@ -2570,7 +2640,13 @@ class Gateway:
         """Reconcile due verdicts; deliver terminal warnings on a separate queue."""
         by_name = {rt.cfg.name: rt for rt in self.runtimes}
         self.store.renew_callback_claims(self._callback_claims)
-        for pending in self.store.pending_callbacks(accounts=by_name):
+        # Old verdicts have no immutable action/session binding either.
+        # Do not resume them for accounts using the safer default.
+        approved_accounts = {name for name, rt in by_name.items()
+                             if rt.cfg.allow_legacy_telegram_approvals}
+        pending_callbacks = (self.store.pending_callbacks(accounts=approved_accounts)
+                             if approved_accounts else [])
+        for pending in pending_callbacks:
             account, cq = pending["account"], pending["callback_query_id"]
             rt = by_name[account]
             row = self.store.advance_callback(account, cq)

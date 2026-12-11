@@ -26,13 +26,14 @@ class ApprovalSweepTest(unittest.IsolatedAsyncioTestCase):
         self.now = 10_000.0
         self.use_patch(patch.object(ledger.time, "time", side_effect=lambda: self.now))
         self.cfg = gw.GatewayConfig(
-            {1}, {7}, [], state_file=str(Path(self.tmp) / "state.json"),
+            {7}, {7}, [], state_file=str(Path(self.tmp) / "state.json"),
             turn_db=str(Path(self.tmp) / "turns.sqlite3"),
         )
         self.tg = AsyncMock()
         self.sock = AsyncMock()
         self.sock.probe_ready.return_value = (True, "fake")
-        self.rt = gw.AccountRuntime(gw.AccountConfig("bot", "unused", "unused", "unused"),
+        self.rt = gw.AccountRuntime(gw.AccountConfig("bot", "unused", "unused", "unused",
+                                                     allow_legacy_telegram_approvals=True),
                                     self.tg, self.sock)
         self.start_gateway()
         self.results = []
@@ -71,10 +72,10 @@ class ApprovalSweepTest(unittest.IsolatedAsyncioTestCase):
 
     def seed(self, cq="tap", *, account="bot", card=44):
         self.g.store.note_callback(account, cq, "approval-" + cq, "approve",
-                                   chat_id=7, thread_id=9, msg_id=card, actor="1")
+                                   chat_id=7, thread_id=9, msg_id=card, actor="7")
 
     def tap(self, cq="tap"):
-        return {"id": cq, "from": {"id": 1}, "data": "approve:approval-" + cq,
+        return {"id": cq, "from": {"id": 7}, "data": "approve:approval-" + cq,
                 "message": {"message_id": 44, "chat": {"id": 7}, "message_thread_id": 9}}
 
     def row(self, cq="tap"):
@@ -96,6 +97,16 @@ class ApprovalSweepTest(unittest.IsolatedAsyncioTestCase):
         await self.g._sweep_pending_callbacks()
         if self.g._handler_tasks:
             await asyncio.gather(*list(self.g._handler_tasks))
+
+    async def test_default_asks_user_to_review_in_muse_and_never_forwards(self):
+        self.rt.cfg.allow_legacy_telegram_approvals = False
+        await self.g._process_callback(self.rt, self.tap())
+        self.tg.answer_callback_query.assert_awaited_once_with(
+            "tap", "Open Muse to review this approval."
+        )
+        self.seed("old")
+        await self.sweep()
+        self.assertEqual(self.submits, [])
 
     async def test_unknown_notice_retries_across_restart_but_verdict_never_replays(self):
         self.seed()
