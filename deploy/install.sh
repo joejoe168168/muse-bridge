@@ -42,7 +42,7 @@ Usage: sudo $0 --owner-id TELEGRAM_USER_ID [options]
   --owner-id ID     your numeric Telegram user ID (repeatable); every bot
                     answers these IDs unless an account opts out
   --sdk-src DIR     use a local muse-gadget-sdk checkout instead of cloning
-                    (it must be at commit $SDK_COMMIT)
+                    (it must contain commit $SDK_COMMIT)
   --dry-run         print the steps, change nothing
   -h, --help        this help
 EOF
@@ -135,25 +135,44 @@ fi
 
 # --- Muse Gadget SDK -----------------------------------------------------------
 SDK_DEST="$PREFIX/vendor/muse-gadget-sdk"
+SDK_MARK="$SDK_DEST/.pinned-commit"
 say "Muse Gadget SDK $SDK_COMMIT -> $SDK_DEST"
-current=""
-if [ -d "$SDK_DEST/.git" ]; then
-    current="$(git -C "$SDK_DEST" rev-parse HEAD 2>/dev/null || true)"
-fi
-if [ "$current" = "$SDK_COMMIT" ]; then
-    echo "    already at the pinned commit"
-else
-    run rm -rf "$SDK_DEST"
-    run install -d -m 0755 "$PREFIX/vendor"
-    if [ -n "$SDK_SRC" ]; then
-        src_commit="$(git -C "$SDK_SRC" rev-parse HEAD 2>/dev/null || true)"
-        [ "$src_commit" = "$SDK_COMMIT" ] \
-            || die "$SDK_SRC is at ${src_commit:-an unknown commit}, expected $SDK_COMMIT"
-        run git clone --quiet --no-hardlinks "$SDK_SRC" "$SDK_DEST"
-    else
-        run git clone --quiet --filter=blob:none "$SDK_REPO" "$SDK_DEST"
+
+# Copy exactly the pinned commit's files (git archive), never a working tree.
+# A local checkout usually belongs to the invoking user, not root: trust it for
+# these commands only, or git stops with "dubious ownership".
+export_sdk() {  # export_sdk REPO_DIR
+    local repo="$1"
+    git -c safe.directory="$repo" -C "$repo" cat-file -e "$SDK_COMMIT^{commit}" 2>/dev/null \
+        || die "$repo does not contain commit $SDK_COMMIT (git fetch there, or omit --sdk-src)"
+    if [ "$DRY_RUN" = 1 ]; then
+        printf '+ git -C %s archive %s | tar -x -C %s\n' "$repo" "$SDK_COMMIT" "$SDK_DEST"
+        return
     fi
-    run git -C "$SDK_DEST" -c advice.detachedHead=false checkout --quiet "$SDK_COMMIT"
+    rm -rf "$SDK_DEST"
+    install -d -m 0755 "$SDK_DEST"
+    git -c safe.directory="$repo" -C "$repo" archive --format=tar "$SDK_COMMIT" \
+        | tar -x -C "$SDK_DEST" --no-same-owner
+    printf '%s\n' "$SDK_COMMIT" > "$SDK_MARK"
+}
+
+if [ "$(cat "$SDK_MARK" 2>/dev/null || true)" = "$SDK_COMMIT" ]; then
+    echo "    already at the pinned commit"
+elif [ -n "$SDK_SRC" ]; then
+    export_sdk "$(cd "$SDK_SRC" && pwd -P)"
+else
+    tmp_clone="$(mktemp -d)"
+    trap 'rm -rf "$tmp_clone"' EXIT
+    if [ "$DRY_RUN" = 1 ]; then
+        printf '+ git clone --filter=blob:none %s %s\n' "$SDK_REPO" "$tmp_clone"
+        printf '+ git -C %s archive %s | tar -x -C %s\n' "$tmp_clone" "$SDK_COMMIT" "$SDK_DEST"
+    else
+        git clone --quiet --filter=blob:none --no-checkout "$SDK_REPO" "$tmp_clone"
+        export_sdk "$tmp_clone"
+    fi
+fi
+if [ "$DRY_RUN" = 0 ] && [ -d "$SDK_DEST" ]; then
+    chmod -R u=rwX,go=rX "$SDK_DEST"   # the gadgets run Python from here as muse-NAME
 fi
 
 say "SDK venv -> $PREFIX/venv"

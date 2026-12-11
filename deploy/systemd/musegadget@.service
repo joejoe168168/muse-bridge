@@ -13,6 +13,9 @@ Description=Chat-only Muse gadget for Telegram bot %i
 Documentation=https://github.com/facebookincubator/muse-gadget-sdk/tree/main/linux
 Wants=network-online.target
 After=network-online.target
+# Only accounts set up by add-account.sh: never mint a fresh identity for an
+# unknown instance name, and don't restart-loop on one.
+ConditionPathExists=/var/lib/musegadget-%i/pairing.json
 
 [Service]
 Type=simple

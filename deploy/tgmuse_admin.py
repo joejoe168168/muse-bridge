@@ -157,8 +157,11 @@ def _read_pairing_source(src: Path) -> dict[str, bytes]:
     return found
 
 
-def import_pairing(src: Path, state_dir: Path, force: bool = False) -> str:
-    """Validate and install the pairing files; returns a short description."""
+def import_pairing(src: Path, state_dir: Path, force: bool = False, write: bool = True) -> str:
+    """Validate and install the pairing files; returns a short description.
+
+    With write=False only validates (add-account.sh runs that first, so a bad
+    archive is refused before any account or folder is created)."""
     files = _read_pairing_source(src)
     missing = [n for n in PAIRING_FILES if n not in files]
     if missing:
@@ -178,11 +181,13 @@ def import_pairing(src: Path, state_dir: Path, force: bool = False) -> str:
     if not SDK_TOKEN_RE.fullmatch(token):
         raise AdminError("sdk_token is not a valid SDK token from gadgets.muse.ai")
 
-    state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-    os.chmod(state_dir, 0o700)
     current = state_dir / "pairing.json"
     if current.exists() and current.read_bytes() != files["pairing.json"] and not force:
         raise AdminError(f"{state_dir} already holds a different pairing; pass --force to replace it")
+    if not write:
+        return f"device {identity['mac']}"
+    state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(state_dir, 0o700)
     for name in PAIRING_FILES:
         data = files[name] if name != "sdk_token" else (token + "\n").encode()
         _write_atomic(state_dir / name, data, 0o600)
@@ -192,7 +197,7 @@ def import_pairing(src: Path, state_dir: Path, force: bool = False) -> str:
 # --- add-account ------------------------------------------------------------
 
 def add_account(path: Path, name: str, token: str, allow_users: list[int], only: bool,
-                replace: bool, inbox_group: str | None = None) -> dict:
+                replace: bool, inbox_group: str | None = None, write: bool = True) -> dict:
     if not NAME_RE.fullmatch(name):
         raise AdminError("account name: 1-24 of a-z 0-9 _ -, starting with a letter or digit")
     token = token.strip()
@@ -236,7 +241,8 @@ def add_account(path: Path, name: str, token: str, allow_users: list[int], only:
         raise AdminError(f"the gateway would reject this config: {exc}") from exc
     finally:
         os.unlink(tmp)
-    _write_atomic(path, data, 0o640)
+    if write:
+        _write_atomic(path, data, 0o640)
     shown = {k: v for k, v in entry.items() if k != "bot_token"}
     shown["bot_id"] = token.split(":", 1)[0]
     return shown
@@ -283,6 +289,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--from", dest="src", type=Path, required=True)
     p.add_argument("--state-dir", type=Path, required=True)
     p.add_argument("--force", action="store_true")
+    p.add_argument("--check-only", action="store_true", help="validate, change nothing")
 
     p = sub.add_parser("add-account")
     p.add_argument("--config", type=Path, required=True)
@@ -290,6 +297,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--allow-user", action="append", default=[])
     p.add_argument("--only", action="store_true")
     p.add_argument("--replace", action="store_true")
+    p.add_argument("--check-only", action="store_true", help="validate, change nothing")
 
     p = sub.add_parser("probe")
     p.add_argument("--socket", required=True)
@@ -301,12 +309,17 @@ def main(argv: list[str] | None = None) -> int:
             made = init_config(args.config, _ids(args.owner_id), args.inbox_dir, args.state_dir)
             print(f"wrote {args.config}" if made else f"{args.config} exists; left unchanged")
         elif args.cmd == "import-pairing":
-            what = import_pairing(args.src, args.state_dir, args.force)
-            print(f"imported pairing for {what} into {args.state_dir}")
+            what = import_pairing(args.src, args.state_dir, args.force, write=not args.check_only)
+            if args.check_only:
+                print(f"pairing for {what} looks good")
+            else:
+                print(f"imported pairing for {what} into {args.state_dir}")
         elif args.cmd == "add-account":
             token = sys.stdin.readline()
-            shown = add_account(args.config, args.name, token, _ids(args.allow_user), args.only, args.replace)
-            print(json.dumps(shown, indent=2))
+            shown = add_account(args.config, args.name, token, _ids(args.allow_user), args.only,
+                                args.replace, write=not args.check_only)
+            if not args.check_only:
+                print(json.dumps(shown, indent=2))
         elif args.cmd == "probe":
             print(probe(args.socket, args.timeout))
     except AdminError as exc:

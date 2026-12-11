@@ -80,8 +80,10 @@ if [ -n "$PAIRING" ] && [ ! -e "$PAIRING" ]; then
 fi
 if [ "$DRY_RUN" = 0 ]; then
     [ "$(id -u)" -eq 0 ] || die "run as root (sudo $0 ...), or add --dry-run to preview"
-    id -u "$GW_USER" >/dev/null 2>&1 && [ -f "$CONF" ] && [ -f /etc/systemd/system/musegadget@.service ] \
-        || die "run deploy/install.sh first"
+    if ! id -u "$GW_USER" >/dev/null 2>&1 || [ ! -f "$CONF" ] \
+            || [ ! -f /etc/systemd/system/musegadget@.service ]; then
+        die "run deploy/install.sh first"
+    fi
 fi
 
 RUN_AS="muse-$NAME"
@@ -102,6 +104,25 @@ if [ "$DRY_RUN" = 0 ]; then
         || die "that does not look like a bot token (digits:letters); nothing was changed"
 fi
 
+# Validate everything that can be wrong before creating anything.
+add_args=(add-account --config "$CONF" --name "$NAME")
+for id in "${ALLOW[@]}"; do
+    add_args+=(--allow-user "$id")
+done
+[ "$ONLY" = 1 ] && add_args+=(--only)
+[ "$REPLACE" = 1 ] && add_args+=(--replace)
+force_arg=()
+[ "$FORCE" = 1 ] && force_arg=(--force)
+if [ "$DRY_RUN" = 0 ]; then
+    say "Checking the bot token, IDs and pairing"
+    printf '%s\n' "$token" | "${ADMIN[@]}" "${add_args[@]}" --check-only \
+        || die "nothing was changed"
+    if [ -n "$PAIRING" ]; then
+        "${ADMIN[@]}" import-pairing --from "$PAIRING" --state-dir "$STATE" "${force_arg[@]}" --check-only \
+            || die "nothing was changed"
+    fi
+fi
+
 say "Run-as account $RUN_AS"
 if id -u "$RUN_AS" >/dev/null 2>&1; then
     echo "    exists"
@@ -114,8 +135,6 @@ run usermod -a -G "$RUN_AS" "$GW_USER"
 
 if [ -n "$PAIRING" ]; then
     say "Pairing -> $STATE"
-    force_arg=()
-    [ "$FORCE" = 1 ] && force_arg=(--force)
     run "${ADMIN[@]}" import-pairing --from "$PAIRING" --state-dir "$STATE" "${force_arg[@]}"
 fi
 
@@ -123,12 +142,6 @@ say "Inbox $INBOX_DIR/$NAME (readable by $RUN_AS only)"
 run install -d -m 0750 -o "$GW_USER" -g "$RUN_AS" "$INBOX_DIR/$NAME"
 
 say "Bot in $CONF"
-add_args=(add-account --config "$CONF" --name "$NAME")
-for id in "${ALLOW[@]}"; do
-    add_args+=(--allow-user "$id")
-done
-[ "$ONLY" = 1 ] && add_args+=(--only)
-[ "$REPLACE" = 1 ] && add_args+=(--replace)
 if [ "$DRY_RUN" = 1 ]; then
     printf '+ %s  (bot token on stdin)\n' "${ADMIN[*]} ${add_args[*]}"
 else

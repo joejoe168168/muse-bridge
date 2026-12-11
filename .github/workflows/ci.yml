@@ -38,7 +38,7 @@ jobs:
           "$RUNNER_TEMP/venv/bin/python" -m unittest discover -s deploy/tests -v 2>&1 | tee "$RUNNER_TEMP/deploy-tests.log"
           ! grep -q 'skipped' "$RUNNER_TEMP/deploy-tests.log"
       - name: Lint deploy scripts
-        run: shellcheck deploy/*.sh
+        run: shellcheck deploy/*.sh deploy/tests/container/*.sh
       - name: Verify systemd units
         run: |
           problems=$(for unit in deploy/systemd/*.service; do

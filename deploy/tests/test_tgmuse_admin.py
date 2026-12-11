@@ -156,6 +156,18 @@ class ConfigTest(unittest.TestCase):
         self.assertEqual(len(data["accounts"]), 1)
         self.assertEqual(data["accounts"][0]["allowed_user_ids"], [333])
 
+    def test_check_only_validates_without_writing(self) -> None:
+        adm.init_config(self.cfg, [111], "/i", "/s")
+        before = self.cfg.read_bytes()
+        adm.add_account(self.cfg, "alpha", BOT_A, [], False, False, write=False)
+        self.assertEqual(self.cfg.read_bytes(), before)
+        with self.assertRaises(adm.AdminError):
+            adm.add_account(self.cfg, "alpha", "bad", [], False, False, write=False)
+        state = Path(self.tmp.name) / "state"
+        src = _tar(Path(self.tmp.name) / "a.tar", GOOD)
+        adm.import_pairing(src, state, write=False)
+        self.assertFalse(state.exists())
+
     def test_cli_reads_token_from_stdin_and_never_prints_it(self) -> None:
         subprocess.run([sys.executable, str(_ADMIN), "init-config", "--config", str(self.cfg),
                         "--owner-id", "111"], check=True, capture_output=True)

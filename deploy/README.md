@@ -215,6 +215,7 @@ sudo systemctl restart tg-muse-gateway
 | `Telegram rejected this account's bot_token` | Wrong or revoked token. Fix it with `add-account.sh NAME --replace --no-pairing` (repeat that account's `--allow-user` / `--only` options). |
 | `Interactive authentication required` | The polkit rule isn't active (polkit older than 0.106, or the rule file is missing). |
 | `musegadget@NAME` exits with status 78 | The system CA store is unreadable or unsafe; fix `/etc/ssl/certs`. |
+| `musegadget@NAME` "skipped" / condition failed | No pairing was imported for NAME. Run `add-account.sh NAME --pairing FILE.tar`. |
 | gadget never connects | `journalctl -u musegadget@NAME -n 50`. Often the pairing was removed in the app or is running on another machine; pair again. |
 
 ## Tests
@@ -227,3 +228,12 @@ python3 -m unittest discover -s deploy/tests                # chat-only gadget, 
 
 The chat-only gadget tests run against the real SDK when `musegadget` is
 importable (CI installs it at the pinned commit).
+
+`deploy/tests/container/run.sh` tests the real install end to end in a
+throwaway Ubuntu 24.04 container running systemd (Docker needed; nothing else
+on the host is touched). It runs `install.sh` and `add-account.sh` for real,
+then checks the refusal paths, each gadget's sandbox and file access, the
+polkit limits, and a full gateway round trip against a fake Telegram API (47
+checks, about a minute). Pass `--sdk-src DIR` to use a local SDK checkout
+instead of cloning it. The container runs `--privileged` because systemd
+needs that to set up the units' sandboxing.
