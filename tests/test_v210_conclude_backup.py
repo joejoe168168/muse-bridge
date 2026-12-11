@@ -2,6 +2,7 @@ import json
 import os
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -14,7 +15,9 @@ class TestV210ConcludeClassifyBackup(unittest.TestCase):
             sdir = Path(tmp) / "state"
             hook_out = Path(tmp) / "hook.jsonl"
             hs = Path(tmp) / "hook.sh"
-            hs.write_text(f"#!/usr/bin/env bash\ncat >> '{hook_out}'\necho >> '{hook_out}'\n")
+            # The hook runs detached; it renames its output into place as its
+            # last step, so once hook.jsonl exists it is done writing.
+            hs.write_text(f"#!/usr/bin/env bash\ncat > '{hook_out}.tmp'\nmv '{hook_out}.tmp' '{hook_out}'\n")
             os.chmod(hs, 0o755)
             cfg = Path(tmp) / "config.json"
             cfg.write_text(json.dumps({"agent_name": "muse-tech", "hooks": {"on_record_script": str(hs)}}))
@@ -29,6 +32,13 @@ class TestV210ConcludeClassifyBackup(unittest.TestCase):
             st = json.loads((sdir / "-100432-t234.json").read_text())
             self.assertEqual(st["carryover_summary"], "决定采用方案 B 并下周一上线")
             self.assertIn("#归档", st["recent_turns"][-1]["text"])
+
+            deadline = time.monotonic() + 10
+            while not hook_out.exists() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            event = json.loads(hook_out.read_text(encoding="utf-8"))
+            self.assertEqual(event["agent_name"], "muse-tech")
+            self.assertIn("决定采用方案 B", json.dumps(event, ensure_ascii=False))
 
     def test_approval_risk_classification(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -6,16 +6,15 @@
 ![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)
 ![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-green.svg)
 
-```
- Telegram                    your Linux server                          Meta Muse
-┌──────────────────┐        ┌────────────────────────────────────┐
-│ @alpha_muse_bot  │──┐     │ tg-muse-gateway   (one process)    │    ┌─────────────┐
-│ @beta_muse_bot   │──┼────▶│  • checks who is writing           │───▶│ musegadget  │──▶ Muse account A
-│ @gamma_muse_bot  │──┘     │  • wakes that account's gadget     │    │ @alpha      │
-└──────────────────┘        │  • streams the answer back         │    └─────────────┘
-       ▲                    │  • puts the gadget to sleep again  │    ┌─────────────┐
-       └────────────────────│                                    │───▶│ @beta, ...  │──▶ Muse account B, C
-            replies         └────────────────────────────────────┘    └─────────────┘
+```text
+ Telegram                your Linux server
+┌───────────────────┐   ┌────────────────────────┐   ┌────────────────────┐
+│ @alpha_muse_bot   │──▶│ tg-muse-gateway        │──▶│ musegadget@alpha   │──▶ Muse A
+│ @beta_muse_bot    │──▶│  • checks the sender   │──▶│ musegadget@beta    │──▶ Muse B
+│ @gamma_muse_bot   │──▶│  • wakes that gadget   │──▶│ musegadget@gamma   │──▶ Muse C
+│                   │◀──│  • sends the answer    │   │ chat-only, starts  │
+│                   │   │  • sleeps it when idle │   │ on demand          │
+└───────────────────┘   └────────────────────────┘   └────────────────────┘
 ```
 
 > **Status.** All automated tests pass, and a full scripted install passes 47
