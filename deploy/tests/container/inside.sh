@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# shellcheck disable=SC2016,SC2317  # helpers run via check/trap; sh -c bodies are single-quoted on purpose
+# shellcheck disable=SC2016,SC2317,SC2329  # helpers run via check/trap; sh -c bodies are single-quoted on purpose
 # Runs inside the test container (as root) after install.sh: adds three
 # accounts with fake pairings, then checks the refusal paths, the gadget
 # sandbox, file access and the polkit limits. Prints ok/FAIL lines.

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# shellcheck disable=SC2317  # helpers run via check/trap; cleanup runs via trap
+# shellcheck disable=SC2317,SC2329  # helpers run via check/trap; cleanup runs via trap
 # Full install test in a throwaway Ubuntu 24.04 container running systemd.
 #
 #   deploy/tests/container/run.sh [--sdk-src DIR] [--keep]
