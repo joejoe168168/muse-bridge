@@ -227,7 +227,8 @@ class ApprovalSweepTest(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(sqlite3.DatabaseError):
                 self.g.store.note_delivered("bot", "commit-fail", "turn-commit")
         finally:
-            self.g.store._db.set_authorizer(None)
+            # Allow-all rather than None: Python 3.10 can't clear an authorizer.
+            self.g.store._db.set_authorizer(lambda *_: sqlite3.SQLITE_OK)
         commit_turn = self.g.store.create_turn(
             account="bot", chat_id=7, session_id=None, session_key="7",
             thread_id=9, user_tg_msg_id=commit_claim["dedup_id"],
