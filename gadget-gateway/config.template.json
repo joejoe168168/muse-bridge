@@ -2,6 +2,7 @@
   "allowed_user_ids": [123456789],
   "allowed_chat_ids": [],
   "state_file": "/var/lib/tg-muse-gateway/state.json",
+  "turn_db": "/var/lib/tg-muse-gateway/turns.sqlite3",
   "inbox_dir": "/var/lib/tg-muse-inbox",
   "inbox_max_bytes": 20971520,
   "inbox_retention_sec": 86400,
@@ -16,20 +17,25 @@
     "notify_on_wake": true,
     "parse_mode": "HTML",
     "ambient_max": 30,
-    "ambient_window_sec": 86400
+    "ambient_window_sec": 86400,
+    "chat_only": true,
+    "reactions": true
   },
   "accounts": [
     {
       "name": "account1",
       "bot_token": "REPLACE_WITH_BOT_TOKEN_1",
       "socket_path": "/run/musegadget-account1/musegadget.sock",
-      "systemd_unit": "musegadget@account1.service"
+      "systemd_unit": "musegadget@account1.service",
+      "inbox_group": "muse-account1"
     },
     {
       "name": "account2",
       "bot_token": "REPLACE_WITH_BOT_TOKEN_2",
       "socket_path": "/run/musegadget-account2/musegadget.sock",
-      "systemd_unit": "musegadget@account2.service"
+      "systemd_unit": "musegadget@account2.service",
+      "inbox_group": "muse-account2",
+      "allowed_user_ids": [987654321]
     }
   ]
 }

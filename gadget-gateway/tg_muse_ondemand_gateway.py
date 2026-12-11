@@ -141,6 +141,20 @@ class AccountConfig:
     start_cmd: list[str] | None = None
     stop_cmd: list[str] | None = None
     is_active_cmd: list[str] | None = None
+    # Per-bot allowlist. By default it is added to the gateway-wide lists, so
+    # the owner can talk to every bot and a designated person to just one.
+    # With inherit_global_allowlist=false only these lists apply to this bot.
+    allowed_user_ids: set[int] = field(default_factory=set)
+    allowed_chat_ids: set[int] = field(default_factory=set)
+    inherit_global_allowlist: bool = True
+    # The gadget behind this bot refuses shell commands and file writes
+    # (deploy/chatonly_gadget.py), so attachment prompts offer file.read only.
+    chat_only: bool = False
+    # Group that may read this bot's inbox (the gadget's run-as group). When
+    # set, inbox folders are 0750 and files 0640 instead of world-readable.
+    inbox_group: str | None = None
+    # 👀 when a message is handed to Muse, 👌 when the reply is delivered.
+    reactions: bool = True
 
     def get_start_cmd(self) -> list[str]:
         return self.start_cmd or ["systemctl", "start", self.systemd_unit]
@@ -168,6 +182,36 @@ class GatewayConfig:
     inbox_dir: str = DEFAULT_INBOX_DIR
     inbox_max_bytes: int = MAX_INBOX_BYTES
     inbox_retention_sec: int = DEFAULT_INBOX_RETENTION_SEC
+    unknown_senders_file: str | None = None
+
+
+def effective_allowlist(cfg: GatewayConfig, acc: AccountConfig) -> tuple[set[int], set[int]]:
+    """(user ids, chat ids) allowed to use this account's bot."""
+    users = set(acc.allowed_user_ids)
+    chats = set(acc.allowed_chat_ids)
+    if acc.inherit_global_allowlist:
+        users |= cfg.allowed_user_ids
+        chats |= cfg.allowed_chat_ids
+    return users, chats
+
+
+def _parse_id_list(raw: Any, field_name: str, where: str) -> set[int]:
+    if raw is None:
+        return set()
+    if not isinstance(raw, (list, tuple)):
+        raise ValueError(f"{where}: {field_name} must be a list of Telegram numeric IDs")
+    out: set[int] = set()
+    for item in raw:
+        if isinstance(item, bool):
+            raise ValueError(f"{where}: {field_name} contains a boolean, not an ID")
+        try:
+            out.add(int(str(item).strip()))
+        except ValueError:
+            raise ValueError(
+                f"{where}: {field_name} entry {item!r} is not a numeric Telegram ID "
+                "(usernames are not accepted: they can change hands)"
+            ) from None
+    return out
 
 
 def sanitize_inbox_filename(raw: str, fallback: str = "file.bin", max_len: int = 96) -> str:
@@ -236,15 +280,11 @@ def load_config(path: str | Path) -> GatewayConfig:
     raw = json.loads(Path(path).read_text(encoding="utf-8"))
     defaults = raw.get("defaults", {})
     hooks = raw.get("hooks", {})
-    allowed_users = {int(x) for x in raw.get("allowed_user_ids", [])}
-    allowed_chats = {int(x) for x in raw.get("allowed_chat_ids", [])}
-    if not allowed_users and not allowed_chats:
-        raise ValueError(
-            "Fail-Closed: refusing to start with empty allowed_user_ids and allowed_chat_ids; "
-            "configure at least one authorized Telegram user ID."
-        )
+    allowed_users = _parse_id_list(raw.get("allowed_user_ids"), "allowed_user_ids", "config")
+    allowed_chats = _parse_id_list(raw.get("allowed_chat_ids"), "allowed_chat_ids", "config")
     accounts: list[AccountConfig] = []
     for item in raw.get("accounts", []):
+        where = f"account {item.get('name')!r}"
         accounts.append(
             AccountConfig(
                 name=str(item["name"]),
@@ -286,10 +326,39 @@ def load_config(path: str | Path) -> GatewayConfig:
                 start_cmd=item.get("start_cmd"),
                 stop_cmd=item.get("stop_cmd"),
                 is_active_cmd=item.get("is_active_cmd"),
+                allowed_user_ids=_parse_id_list(item.get("allowed_user_ids"), "allowed_user_ids", where),
+                allowed_chat_ids=_parse_id_list(item.get("allowed_chat_ids"), "allowed_chat_ids", where),
+                inherit_global_allowlist=bool(item.get("inherit_global_allowlist", True)),
+                chat_only=bool(item.get("chat_only", defaults.get("chat_only", False))),
+                inbox_group=(str(item["inbox_group"]) if item.get("inbox_group") else None),
+                reactions=bool(item.get("reactions", defaults.get("reactions", True))),
             )
         )
     if not accounts:
         raise ValueError("No accounts configured in config file.")
+    seen_names: set[str] = set()
+    seen_tokens: dict[str, str] = {}
+    for acc in accounts:
+        if acc.name in seen_names:
+            raise ValueError(f"Duplicate account name {acc.name!r}: names key the saved state.")
+        seen_names.add(acc.name)
+        if acc.bot_token in seen_tokens:
+            raise ValueError(
+                f"Accounts {seen_tokens[acc.bot_token]!r} and {acc.name!r} use the same bot_token; "
+                "two pollers on one bot make Telegram return 409 Conflict. Use one bot per account."
+            )
+        seen_tokens[acc.bot_token] = acc.name
+    for acc in accounts:
+        users = set(acc.allowed_user_ids)
+        chats = set(acc.allowed_chat_ids)
+        if acc.inherit_global_allowlist:
+            users |= allowed_users
+            chats |= allowed_chats
+        if not users and not chats:
+            raise ValueError(
+                f"Fail-Closed: account {acc.name!r} has no authorized Telegram user or chat ID; "
+                "set allowed_user_ids globally or on the account."
+            )
     on_record = hooks.get("on_record_script") or raw.get("on_record_script")
     if on_record:
         on_record = os.path.expanduser(str(on_record))
@@ -312,6 +381,9 @@ def load_config(path: str | Path) -> GatewayConfig:
             MAX_IMAGE_BYTES, int(raw.get("inbox_max_bytes") or MAX_INBOX_BYTES)
         ),
         inbox_retention_sec=max(60, int(raw.get("inbox_retention_sec") or DEFAULT_INBOX_RETENTION_SEC)),
+        unknown_senders_file=(
+            os.path.expanduser(str(raw["unknown_senders_file"])) if raw.get("unknown_senders_file") else None
+        ),
     )
 
 
@@ -329,6 +401,21 @@ def make_session_id(chat_id: int, thread_id: int | None, epoch: int = 0) -> str:
             f"telegram-muse-bridge:{chat_id}:{thread_id or 0}:{epoch}",
         )
     )
+
+
+# Shown in Telegram's "/" menu. Mirrors _handle_command; none of them wakes Muse.
+BOT_COMMANDS: list[tuple[str, str]] = [
+    ("status", "在线状态 / Status"),
+    ("new", "新建侧会话 / New side chat"),
+    ("sessions", "列出侧会话 / List side chats"),
+    ("use", "切换侧会话 <序号> / Switch side chat"),
+    ("main", "回到主对话 / Back to main chat"),
+    ("rename", "命名侧会话 <序号> <名称> / Rename side chat"),
+    ("sleep", "立即休眠 / Disconnect now"),
+    ("help", "帮助 / Help"),
+]
+REACTION_SEEN = "👀"
+REACTION_DONE = "👌"
 
 
 # Marker on the machine-generated approval receipt. Reserved for the gateway:
@@ -487,6 +574,29 @@ class TelegramClient:
             )
         except Exception:
             pass
+
+    async def set_reaction(self, chat_id: int, message_id: int, emoji: str | None) -> None:
+        """Best-effort status reaction on the user's message (None clears it)."""
+        reaction = [{"type": "emoji", "emoji": emoji}] if emoji else []
+        try:
+            await self.call(
+                "setMessageReaction",
+                {"chat_id": chat_id, "message_id": message_id, "reaction": reaction},
+                timeout=10.0,
+            )
+        except Exception as exc:
+            log.debug("setMessageReaction failed: %s", exc)
+
+    async def set_my_commands(self, commands: list[tuple[str, str]]) -> None:
+        """Publish the bot's command menu (the "/" button in Telegram)."""
+        try:
+            await self.call(
+                "setMyCommands",
+                {"commands": [{"command": c, "description": d} for c, d in commands]},
+                timeout=15.0,
+            )
+        except Exception as exc:
+            log.debug("setMyCommands failed: %s", exc)
 
     async def answer_callback_query(
         self, callback_query_id: str, text: str | None = None, show_alert: bool = False
@@ -799,6 +909,7 @@ class TelegramNotifier:
         status_msg_id: int | None = None,
         *,
         parse_mode: str = "HTML",
+        react_msg_id: int | None = None,
     ) -> None:
         self.rt = rt
         self.chat_id = chat_id
@@ -807,6 +918,10 @@ class TelegramNotifier:
         self.status_msg_id = status_msg_id
         self.parse_mode = parse_mode
         self._status_text = ""
+        # The user's message gets 👌 once the first answer has been delivered
+        # (the turn itself stays open a while longer for late replies).
+        self.react_msg_id = react_msg_id
+        self._reacted = False
 
     @property
     def has_status(self) -> bool:
@@ -849,6 +964,9 @@ class TelegramNotifier:
                 thread_id=self.thread_id,
                 parse_mode=mode,
             )
+        if self.react_msg_id and not self._reacted:
+            self._reacted = True
+            await self.rt.tg.set_reaction(self.chat_id, self.react_msg_id, REACTION_DONE)
 
 
 class Gateway:
@@ -867,6 +985,7 @@ class Gateway:
         self.session_locks: dict[str, asyncio.Lock] = {}
         self._callback_claims: dict[tuple[str, str], str] = {}
         self._handler_tasks: set[asyncio.Task] = set()
+        self._unknown_logged_at: dict[tuple[str, int], float] = {}
         self._load_state()
 
     def _spawn_guard(self, rt: AccountRuntime, upd_id: int, upd: dict, handler) -> None:
@@ -1044,23 +1163,99 @@ class Gateway:
             log.warning("Could not save state file %s: %s", p, exc)
             return False
 
-    def _is_authorized(self, msg: dict[str, Any]) -> bool:
+    def _is_authorized(self, rt: AccountRuntime, msg: dict[str, Any]) -> bool:
+        """Whether this bot may act on the message (its own and, unless opted out, the global lists)."""
+        users, chats = effective_allowlist(self.cfg, rt.cfg)
         user_id = msg.get("from", {}).get("id")
         chat_id = msg.get("chat", {}).get("id")
-        if user_id is not None and int(user_id) in self.cfg.allowed_user_ids:
+        if user_id is not None and int(user_id) in users:
             return True
-        if chat_id is not None and int(chat_id) in self.cfg.allowed_chat_ids:
+        if chat_id is not None and int(chat_id) in chats:
             return True
         return False
 
-    def _is_authorized_callback(self, cq: dict[str, Any]) -> bool:
+    def _is_authorized_callback(self, rt: AccountRuntime, cq: dict[str, Any]) -> bool:
         """Approval taps are stricter than messages: only allowed *users* may decide.
 
         Chat-level authorization is deliberately NOT honored here. If a group were
         whitelisted, every member of it could otherwise approve a privileged action.
         """
+        users, _ = effective_allowlist(self.cfg, rt.cfg)
         user_id = (cq.get("from") or {}).get("id")
-        return user_id is not None and int(user_id) in self.cfg.allowed_user_ids
+        return user_id is not None and int(user_id) in users
+
+    def _unknown_senders_path(self) -> Path:
+        if self.cfg.unknown_senders_file:
+            return Path(self.cfg.unknown_senders_file)
+        return Path(self.cfg.state_file).with_name("unknown_senders.json")
+
+    def _note_unknown_sender(self, rt: AccountRuntime, sender: dict[str, Any],
+                             chat: dict[str, Any], reason: str) -> None:
+        """Remember who was turned away, so the owner can find an ID to allow.
+
+        Nothing is sent back: a stranger learns nothing about the bot. The log line
+        and the file write are rate-limited per (bot, sender) so a flood can't churn
+        the disk; the file keeps the 100 most recent senders.
+        """
+        try:
+            uid = int(sender.get("id"))
+        except (TypeError, ValueError):
+            return
+        key = (rt.cfg.name, uid)
+        now = time.time()
+        last = self._unknown_logged_at.get(key, 0.0)
+        if now - last < 600:
+            return
+        if len(self._unknown_logged_at) > 1000:
+            self._unknown_logged_at.clear()
+        self._unknown_logged_at[key] = now
+        username = str(sender.get("username") or "")
+        name = " ".join(
+            str(x) for x in (sender.get("first_name"), sender.get("last_name")) if x
+        )[:64]
+        log.warning(
+            "[%s] Ignored %s from Telegram user %s%s (chat %s). To allow them, add %s to "
+            "this account's allowed_user_ids.",
+            rt.cfg.name, reason, uid, f" (@{username})" if username else "",
+            chat.get("id"), uid,
+        )
+        path = self._unknown_senders_path()
+        try:
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+                entries = data.get("senders") if isinstance(data, dict) else None
+                if not isinstance(entries, list):
+                    entries = []
+            except (OSError, ValueError):
+                entries = []
+            stamp = datetime.now(timezone.utc).isoformat(timespec="seconds")
+            found = None
+            for entry in entries:
+                if isinstance(entry, dict) and entry.get("account") == rt.cfg.name and entry.get("user_id") == uid:
+                    found = entry
+                    break
+            if found is None:
+                found = {"account": rt.cfg.name, "user_id": uid, "first_seen": stamp, "count": 0}
+                entries.append(found)
+            found.update({
+                "username": username,
+                "name": name,
+                "chat_id": chat.get("id"),
+                "chat_type": chat.get("type"),
+                "reason": reason,
+                "last_seen": stamp,
+                "count": int(found.get("count") or 0) + 1,
+            })
+            entries = [e for e in entries if isinstance(e, dict)]
+            entries.sort(key=lambda e: str(e.get("last_seen") or ""))
+            entries = entries[-100:]
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_name(path.name + ".tmp")
+            tmp.write_text(json.dumps({"senders": entries}, ensure_ascii=False, indent=2), encoding="utf-8")
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, path)
+        except OSError as exc:
+            log.debug("could not record unknown sender: %s", exc)
 
     def route_group_message(self, rt: AccountRuntime, msg: dict[str, Any], text: str) -> tuple[str, str]:
         """3-way routing for authorized messages: returns ('WAKE'|'AMBIENT', cleaned_text)."""
@@ -1121,16 +1316,35 @@ class Gateway:
         except Exception as exc:
             log.warning("[%s] on_record_script failed: %s", rt.cfg.name, exc)
 
+    def _inbox_gid(self, rt: AccountRuntime) -> int | None:
+        group = getattr(rt.cfg, "inbox_group", None)
+        if not group:
+            return None
+        try:
+            import grp
+            return grp.getgrnam(group).gr_gid
+        except (ImportError, KeyError):
+            log.warning("[%s] inbox_group %r does not exist; using world-readable inbox",
+                        rt.cfg.name, group)
+            return None
+
     def _inbox_dir_for(self, rt: AccountRuntime) -> Path:
         folder = Path(self.cfg.inbox_dir) / rt.cfg.name
         folder.mkdir(parents=True, exist_ok=True)
         # `muse` (MUSEGADGET_RUN_AS) runs device commands as an unprivileged account;
         # it needs traverse+read on the inbox but must not be able to write it.
+        # With inbox_group set, only that account's group can read this bot's
+        # files, so one Muse can't read what was sent to another.
+        gid = self._inbox_gid(rt)
         try:
             os.chmod(Path(self.cfg.inbox_dir), 0o755)
-            os.chmod(folder, 0o755)
+            if gid is not None:
+                os.chown(folder, -1, gid)
+                os.chmod(folder, 0o750)
+            else:
+                os.chmod(folder, 0o755)
         except OSError as exc:
-            log.warning("[%s] could not relax inbox permissions: %s", rt.cfg.name, exc)
+            log.warning("[%s] could not set inbox permissions: %s", rt.cfg.name, exc)
         return folder
 
     def _prune_inbox(self) -> None:
@@ -1150,7 +1364,7 @@ class Gateway:
             log.info("Pruned %d expired inbox file(s)", removed)
 
     def _build_attachment_prompt(
-        self, path: Path, attachment: dict[str, Any], caption: str
+        self, path: Path, attachment: dict[str, Any], caption: str, chat_only: bool = False
     ) -> str:
         labels = {
             "document": "文件",
@@ -1183,6 +1397,15 @@ class Gateway:
             f"说明：该路径仅本机可访问，{self.cfg.inbox_retention_sec // 3600} 小时后自动删除；"
             f"单文件上限 {human_size(self.cfg.inbox_max_bytes)}。",
         ]
+        if chat_only:
+            # The gadget refuses system.run and file.write (deploy/chatonly_gadget.py).
+            lines = [ln for ln in lines if not ln.startswith("2. system.run")]
+            at = next((i for i, ln in enumerate(lines) if ln.startswith("1. file.read")), len(lines) - 1) + 1
+            lines[at:at] = [
+                "这台设备是只读的聊天网关：只有 file.read 可用（仅限这个收件目录），"
+                "system.run 与 file.write 已禁用，请勿调用。",
+                "(Chat-only device: only file.read works, and only inside this inbox folder.)",
+            ]
         if caption:
             lines += ["", f"用户附带的话：{caption}"]
         return "\n".join(lines)
@@ -1238,9 +1461,14 @@ class Gateway:
         folder = self._inbox_dir_for(rt)
         stamp = time.strftime("%Y%m%d-%H%M%S")
         path = folder / f"{stamp}-{sanitize_inbox_filename(name)}"
+        gid = self._inbox_gid(rt)
         try:
             path.write_bytes(data)
-            os.chmod(path, 0o644)
+            if gid is not None:
+                os.chown(path, -1, gid)
+                os.chmod(path, 0o640)
+            else:
+                os.chmod(path, 0o644)
         except OSError as exc:
             return None, f"写入本机失败：{exc}", None
         self._prune_inbox()
@@ -1482,8 +1710,10 @@ class Gateway:
         upd_id: int | None = None, on_submitted=None, dedup_msg_id: int | None = None,
         callback_claim: tuple[str, str] | None = None,
     ) -> None:
-        if not self._is_authorized(msg):
+        if not self._is_authorized(rt, msg):
             log.debug("[%s] DROP unauthorized message from %s", rt.cfg.name, msg.get("from", {}).get("id"))
+            if not internal:
+                self._note_unknown_sender(rt, msg.get("from") or {}, msg.get("chat") or {}, "a message")
             self._confirm_update(rt.cfg.name, upd_id)
             return
 
@@ -1570,6 +1800,10 @@ class Gateway:
                 self._confirm_update(rt.cfg.name, upd_id)
                 return
 
+        react = rt.cfg.reactions and not internal and msg_id > 0
+        if react:
+            await rt.tg.set_reaction(chat_id, msg_id, REACTION_SEEN)
+
         chat_lock = rt.get_chat_lock(chat_id, thread_id)
         async with chat_lock:
             rt.in_flight += 1
@@ -1626,7 +1860,7 @@ class Gateway:
                         image_payload = inline_image
                     elif saved_path is not None:
                         outbound_text = self._build_attachment_prompt(
-                            saved_path, attachment, raw_text
+                            saved_path, attachment, raw_text, chat_only=rt.cfg.chat_only
                         )
 
                 if ambient_items:
@@ -1678,6 +1912,7 @@ class Gateway:
                     notifier = TelegramNotifier(
                         rt, chat_id, thread_id, reply_to, wake_notice_id,
                         parse_mode=rt.cfg.parse_mode,
+                        react_msg_id=msg_id if react else None,
                     )
                     driver = TurnDriver(
                         account=rt.cfg.name,
@@ -1802,13 +2037,14 @@ class Gateway:
         thread_id = origin.get("message_thread_id")
         actor = (cq.get("from") or {}).get("id")
 
-        if not self._is_authorized_callback(cq):
+        if not self._is_authorized_callback(rt, cq):
             log.warning(
                 "[%s] DROP unauthorized approval tap from %s (data=%s)",
                 rt.cfg.name,
                 actor,
                 data[:40],
             )
+            self._note_unknown_sender(rt, cq.get("from") or {}, chat, "an approval tap")
             if cq_id:
                 await rt.tg.answer_callback_query(cq_id, "无权操作", show_alert=True)
             self._confirm_update(rt.cfg.name, upd_id)
@@ -1909,10 +2145,22 @@ class Gateway:
                     rt.sock.socket_path,
                     rt.cfg.idle_timeout_sec,
                 )
+                await rt.tg.set_my_commands(BOT_COMMANDS)
                 break
             except Exception as exc:
-                log.warning("[%s] getMe failed, retrying in 5s: %s", rt.cfg.name, exc)
-                await asyncio.sleep(5.0)
+                if "HTTP 401" in str(exc) or "HTTP 404" in str(exc):
+                    log.error(
+                        "[%s] Telegram rejected this account's bot_token (%s). Check the token "
+                        "from @BotFather; retrying in 60s.", rt.cfg.name, str(exc)[:80],
+                    )
+                    delay = 60.0
+                else:
+                    log.warning("[%s] getMe failed, retrying in 5s: %s", rt.cfg.name, exc)
+                    delay = 5.0
+                try:
+                    await asyncio.wait_for(self.stop_event.wait(), timeout=delay)
+                except asyncio.TimeoutError:
+                    pass
 
         backoff = 2.0
         while not self.stop_event.is_set():
@@ -1967,7 +2215,15 @@ class Gateway:
             except asyncio.CancelledError:
                 break
             except Exception as exc:
-                log.warning("[%s] getUpdates error (retry in %.0fs): %s", rt.cfg.name, backoff, exc)
+                if "HTTP 409" in str(exc):
+                    log.error(
+                        "[%s] Telegram 409 Conflict: another program is reading this bot "
+                        "(a second gateway, an old in-VM bridge, or a webhook). Stop it, or for a "
+                        "webhook call deleteWebhook once. Retrying in %.0fs.",
+                        rt.cfg.name, backoff,
+                    )
+                else:
+                    log.warning("[%s] getUpdates error (retry in %.0fs): %s", rt.cfg.name, backoff, exc)
                 try:
                     await asyncio.wait_for(self.stop_event.wait(), timeout=backoff)
                 except asyncio.TimeoutError:
@@ -2377,16 +2633,46 @@ class Gateway:
         self.store.close()
 
 
+def describe_config(cfg: GatewayConfig) -> str:
+    """Human-readable summary of who each bot answers; never prints tokens."""
+    lines = []
+    for acc in cfg.accounts:
+        users, chats = effective_allowlist(cfg, acc)
+        bot_id = acc.bot_token.split(":", 1)[0] if ":" in acc.bot_token else "?"
+        flags = [f for f, on in (("chat-only", acc.chat_only), ("reactions", acc.reactions)) if on]
+        lines.append(f"{acc.name}: bot id {bot_id}, unit {acc.systemd_unit}, socket {acc.socket_path}")
+        lines.append(f"  answers Telegram users: {', '.join(map(str, sorted(users))) or '(none)'}")
+        if chats:
+            lines.append(f"  answers group chats:    {', '.join(map(str, sorted(chats)))}")
+        if acc.inbox_group:
+            lines.append(f"  inbox group: {acc.inbox_group}")
+        if flags:
+            lines.append(f"  options: {', '.join(flags)}")
+    return "\n".join(lines)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="On-demand Telegram gateway for Meta Muse Gadget SDK (v3.1.12)")
     parser.add_argument("--config", required=True, help="Path to JSON config file")
     parser.add_argument("--verbose", "-v", action="store_true", help="Enable debug logging")
+    parser.add_argument("--check", action="store_true",
+                        help="Validate the config, print who each bot answers, and exit")
     args = parser.parse_args()
 
     logging.basicConfig(
         level=logging.DEBUG if args.verbose else logging.INFO,
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
+
+    if args.check:
+        try:
+            cfg = load_config(args.config)
+        except (OSError, ValueError) as exc:
+            print(f"Config error: {exc}", file=sys.stderr)
+            return 1
+        print(describe_config(cfg))
+        print(f"OK: {len(cfg.accounts)} account(s)")
+        return 0
 
     cfg = load_config(args.config)
     gw = Gateway(cfg)
